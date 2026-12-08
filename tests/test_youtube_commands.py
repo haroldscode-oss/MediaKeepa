@@ -2,12 +2,13 @@ import atexit
 import os
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 _test_downloads = tempfile.TemporaryDirectory(prefix="mediakeepa-youtube-test-")
 atexit.register(_test_downloads.cleanup)
 os.environ.setdefault("MEDIAKEEPA_TEMP_DOWNLOADS_DIR", _test_downloads.name)
 
-from server import build_yt_dlp_command, summarize_yt_dlp_failure
+from server import app, build_yt_dlp_command, run_yt_dlp_with_clients, summarize_yt_dlp_failure
 
 
 class YouTubeCommandTests(unittest.TestCase):
@@ -40,6 +41,31 @@ class YouTubeCommandTests(unittest.TestCase):
         summary = summarize_yt_dlp_failure(stderr, url)
 
         self.assertEqual(summary, "Unsupported URL: the provided URL")
+
+    @patch("server.subprocess.run")
+    def test_youtube_starts_with_the_default_client_selection(self, run):
+        run.return_value = Mock(returncode=0, stdout="{}")
+        url = "https://www.youtube.com/watch?v=YE7VzlLtp-4"
+
+        _, client = run_yt_dlp_with_clients(["yt-dlp", "--dump-json"], url)
+
+        self.assertIsNone(client)
+        self.assertNotIn("--extractor-args", run.call_args.args[0])
+
+    @patch("server.subprocess.run")
+    def test_video_info_reports_server_authentication_requirement(self, run):
+        run.return_value = Mock(
+            returncode=1,
+            stdout="",
+            stderr="ERROR: [youtube] Sign in to confirm you’re not a bot.",
+        )
+        url = "https://www.youtube.com/watch?v=YE7VzlLtp-4"
+
+        response = app.test_client().post("/video-info", json={"url": url})
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("requires sign-in", response.get_json()["message"])
+        self.assertFalse(response.get_json()["retryable"])
 
 
 if __name__ == "__main__":

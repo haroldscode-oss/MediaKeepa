@@ -135,11 +135,13 @@ YOUTUBE_COOKIE_DOMAINS = (
 )
 
 YOUTUBE_PLAYER_CLIENTS = [
-    "tv",            # First choice: works without cookies, broad support
-    "android_vr",    # Backup client that currently bypasses most checks
-    "web_embedded",  # Only embeddable videos, but still useful fallback
-    "web_safari",    # Last resort without PO token
+    None,  # Let the installed yt-dlp select clients for the current session.
+    "tv",
+    "android_vr",
+    "web_embedded",
+    "web_safari",
 ]
+YOUTUBE_SIGN_IN_MESSAGE = "YouTube requires sign-in for requests from this server. The hosted downloader needs an authorized YouTube session."
 YOUTUBE_JS_RUNTIME = os.environ.get("YT_DLP_JS_RUNTIME", "node").strip()
 YOUTUBE_REMOTE_COMPONENT = os.environ.get(
     "YT_DLP_REMOTE_COMPONENT",
@@ -303,14 +305,22 @@ def summarize_yt_dlp_failure(stderr_text, url, limit=500):
     return detail[:limit]
 
 
+class YouTubeAuthenticationRequired(RuntimeError):
+    pass
+
+
+def is_youtube_sign_in_error(output):
+    detail = output.lower()
+    return "sign in to confirm" in detail and "bot" in detail
+
+
 def run_yt_dlp_with_clients(base_args, url, preferred_clients=None, log_prefix="yt-dlp", **kwargs):
     """Try yt-dlp with multiple player clients, returning (result, client_used)."""
-    clients = [None]
-    if is_youtube_url(url):
-        clients = preferred_clients or YOUTUBE_PLAYER_CLIENTS
+    youtube = is_youtube_url(url)
+    clients = (preferred_clients or YOUTUBE_PLAYER_CLIENTS) if youtube else [None]
 
     last_result = None
-    last_client = None
+    youtube_requires_sign_in = False
 
     for client in clients:
         command = build_yt_dlp_command(base_args, url, client)
@@ -323,17 +333,21 @@ def run_yt_dlp_with_clients(base_args, url, preferred_clients=None, log_prefix="
             run_kwargs.setdefault("errors", "replace")
         result = subprocess.run(command, **run_kwargs)
         last_result = result
-        last_client = client
 
         if result.returncode == 0 and (not kwargs.get("capture_output") or result.stdout):
             print(f"✅ {log_prefix}: client '{client_label}' succeeded")
             return result, client
 
         stderr_text = (result.stderr or "").strip()
+        if youtube and is_youtube_sign_in_error(stderr_text):
+            youtube_requires_sign_in = True
         if stderr_text:
             print(f"⚠️ {log_prefix}: client '{client_label}' failed: {stderr_text}")
         else:
             print(f"⚠️ {log_prefix}: client '{client_label}' exited with code {result.returncode}")
+
+    if youtube_requires_sign_in:
+        raise YouTubeAuthenticationRequired(YOUTUBE_SIGN_IN_MESSAGE)
 
     client_summary = ", ".join((client or "default") for client in clients)
     detail = summarize_yt_dlp_failure(
@@ -1837,6 +1851,7 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
         clients = preferred_clients or [None]
         last_error_lower = ""
         last_user_message = "Unable to download this video. Please try a different link."
+        youtube_requires_sign_in = False
         success = False
         successful_client = None
         player_download_path = None
@@ -1931,6 +1946,8 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
                 break
 
             all_output = stderr_lines + stdout_lines
+            if is_youtube_url(url) and is_youtube_sign_in_error("\n".join(all_output)):
+                youtube_requires_sign_in = True
             technical_error = ""
             for line in all_output:
                 line_lower = line.lower()
@@ -1982,7 +1999,9 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
                 print(f"TikTok player fallback download failed: {player_error}")
 
         if not success:
-            if retry_count < MAX_RETRIES:
+            if youtube_requires_sign_in:
+                last_user_message = YOUTUBE_SIGN_IN_MESSAGE
+            elif retry_count < MAX_RETRIES:
                 should_retry = any(x in last_error_lower for x in ['403', 'forbidden', 'timeout', 'connection', 'network'])
 
                 if should_retry:
@@ -3008,6 +3027,12 @@ def video_info():
             "status": "error",
             "message": "Request timed out"
         }), 500
+    except YouTubeAuthenticationRequired as e:
+        return jsonify({
+            "status": "error",
+            "message": str(e),
+            "retryable": False,
+        }), 503
     except TikTokPlayerUnavailable as e:
         print(f"TikTok player unavailable: {e}")
         return jsonify({
