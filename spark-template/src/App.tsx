@@ -1047,7 +1047,7 @@ function DownloaderPage() {
                     <img
                       src={videoInfo.thumbnail}
                       alt={videoInfo.title}
-                      className="h-auto w-auto max-h-[min(24rem,50svh)] max-w-full shrink-0 self-center rounded-lg object-contain sm:max-w-[45%] sm:max-lg:self-start lg:max-h-[min(14.5rem,72.5svh)] lg:max-w-[min(23.2rem,75%)]"
+                      className="h-auto w-auto max-h-[min(24rem,50svh)] max-w-full shrink-0 self-center rounded-lg object-contain sm:max-w-[45%] sm:max-lg:self-start lg:max-h-[min(12.5rem,62.5svh)] lg:max-w-[min(20rem,75%)]"
                     />
                     <div className="min-w-0 flex-1 space-y-1 wrap-break-word">
                       <h2 className="font-semibold text-lg leading-snug">{videoInfo.title}</h2>
