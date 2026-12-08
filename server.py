@@ -142,6 +142,7 @@ YOUTUBE_PLAYER_CLIENTS = [
     "web_safari",
 ]
 YOUTUBE_SIGN_IN_MESSAGE = "YouTube requires sign-in for requests from this server. The hosted downloader needs an authorized YouTube session."
+FACEBOOK_SIGN_IN_MESSAGE = "Facebook requires sign-in to view this video. To download with MediaKeepa, use a Facebook link that plays while signed out."
 YOUTUBE_JS_RUNTIME = os.environ.get("YT_DLP_JS_RUNTIME", "node").strip()
 YOUTUBE_REMOTE_COMPONENT = os.environ.get(
     "YT_DLP_REMOTE_COMPONENT",
@@ -309,6 +310,27 @@ class YouTubeAuthenticationRequired(RuntimeError):
     pass
 
 
+class FacebookAuthenticationRequired(RuntimeError):
+    pass
+
+
+def facebook_authentication_response():
+    return jsonify({
+        "status": "error",
+        "code": "facebook_sign_in_required",
+        "message": FACEBOOK_SIGN_IN_MESSAGE,
+        "retryable": False,
+    }), 403
+
+
+def is_facebook_sign_in_error(output):
+    return re.search(
+        r"^ERROR:\s*\[facebook(?::[\w-]+)?\][^\n]*requires authentication\b",
+        output,
+        re.IGNORECASE | re.MULTILINE,
+    ) is not None
+
+
 def is_youtube_sign_in_error(output):
     detail = output.lower()
     return "sign in to confirm" in detail and "bot" in detail
@@ -345,6 +367,9 @@ def run_yt_dlp_with_clients(base_args, url, preferred_clients=None, log_prefix="
             print(f"⚠️ {log_prefix}: client '{client_label}' failed: {stderr_text}")
         else:
             print(f"⚠️ {log_prefix}: client '{client_label}' exited with code {result.returncode}")
+
+        if is_facebook_sign_in_error(stderr_text):
+            raise FacebookAuthenticationRequired(FACEBOOK_SIGN_IN_MESSAGE)
 
     if youtube_requires_sign_in:
         raise YouTubeAuthenticationRequired(YOUTUBE_SIGN_IN_MESSAGE)
@@ -1946,7 +1971,13 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
                 break
 
             all_output = stderr_lines + stdout_lines
-            if is_youtube_url(url) and is_youtube_sign_in_error("\n".join(all_output)):
+            process_output = "\n".join(all_output)
+            if is_facebook_sign_in_error(process_output):
+                download_progress[session_id].update(
+                    status="error", message=FACEBOOK_SIGN_IN_MESSAGE, progress=0,
+                )
+                return
+            if is_youtube_url(url) and is_youtube_sign_in_error(process_output):
                 youtube_requires_sign_in = True
             technical_error = ""
             for line in all_output:
@@ -2697,6 +2728,8 @@ def video_info():
             video_data = json.loads(result.stdout)
             if used_client:
                 print(f"🎯 Using YouTube client: {used_client}")
+        except FacebookAuthenticationRequired:
+            return facebook_authentication_response()
         except (RuntimeError, subprocess.TimeoutExpired) as extractor_error:
             if not is_tiktok_url(url):
                 raise
@@ -3100,7 +3133,9 @@ def get_video_url():
             "status": "success",
             "videoUrl": video_url
         })
-        
+
+    except FacebookAuthenticationRequired:
+        return facebook_authentication_response()
     except subprocess.TimeoutExpired:
         return jsonify({
             "status": "error",

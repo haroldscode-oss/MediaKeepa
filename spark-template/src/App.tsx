@@ -136,6 +136,7 @@ function DownloaderPage() {
   const [selectedQuality, setSelectedQuality] = useState<Quality | null>(null)
   const [selectedBitrate, setSelectedBitrate] = useState<Bitrate | null>(null)
   const [error, setError] = useState("")
+  const [facebookSignInUrl, setFacebookSignInUrl] = useState("")
   const [isDownloading, setIsDownloading] = useState(false)
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null)
   const [downloadComplete, setDownloadComplete] = useState(false)
@@ -232,6 +233,7 @@ function DownloaderPage() {
   const fetchVideoInfo = async (videoUrl: string) => {
     setIsLoading(true)
     setError("")
+    setFacebookSignInUrl("")
     toast.dismiss(TOAST_IDS.videoInfoError)
     // Reset download states when fetching new video
     setDownloadComplete(false)
@@ -259,6 +261,18 @@ function DownloaderPage() {
       })
 
       const data = await response.json()
+
+      if (response.status === 403 && data.code === "facebook_sign_in_required") {
+        const link = new URL(videoUrl)
+        const host = link.hostname
+        if ((link.protocol === "https:" || link.protocol === "http:") &&
+            (host === "fb.watch" || host === "facebook.com" || host.endsWith(".facebook.com"))) {
+          setFacebookSignInUrl(videoUrl)
+        }
+        setError(data.message)
+        setVideoInfo(null)
+        return
+      }
 
       // Flask backend returns { status: "success", title: "...", thumbnail: "...", ... }
       if (!response.ok || data.status !== 'success') {
@@ -992,6 +1006,11 @@ function DownloaderPage() {
                 className="text-sm text-destructive"
               >
                 {error}
+                {facebookSignInUrl && facebookSignInUrl === url && (
+                  <a className="ml-1 font-medium underline" href={facebookSignInUrl} target="_blank" rel="noopener noreferrer">
+                    Open on Facebook
+                  </a>
+                )}
               </motion.p>
             )}
             <AnimatePresence>
