@@ -29,7 +29,7 @@ export function AppHeader() {
                 className={({ isActive }) => {
                   const isCurrent = isActive || (to === "/downloader" && pathname === "/")
                   return cn(
-                    "flex h-8 items-center gap-1.5 rounded-full px-2 text-[0.6875rem] font-medium text-muted-foreground transition-colors hover:text-foreground @[20.5rem]:px-2.5",
+                    "flex h-7 items-center gap-1.5 rounded-full px-2 text-[0.6875rem] font-medium text-muted-foreground transition-colors hover:text-foreground @[20.5rem]:px-2.5",
                     isCurrent && "bg-foreground text-background hover:text-background"
                   )
                 }}
