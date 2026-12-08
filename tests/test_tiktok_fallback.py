@@ -1,4 +1,5 @@
 import atexit
+import json
 import os
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ atexit.register(_test_downloads.cleanup)
 os.environ.setdefault("MEDIAKEEPA_TEMP_DOWNLOADS_DIR", _test_downloads.name)
 
 from server import (  # noqa: E402
+    app,
     build_tiktok_player_metadata,
     choose_tiktok_format,
     extract_tiktok_post_id,
@@ -130,6 +132,31 @@ class TikTokFallbackTests(unittest.TestCase):
         self.assertEqual(metadata["id"], "7542284447299669261")
         self.assertEqual(mock_get.call_count, 2)
         self.assertEqual(mock_get.call_args_list[1].kwargs["params"]["aid"], "1459")
+
+    @patch("server.fetch_tiktok_player_metadata")
+    @patch("server.run_yt_dlp_with_clients")
+    def test_video_info_uses_successful_yt_dlp_without_public_player(self, run_yt_dlp, public_player):
+        run_yt_dlp.return_value = (
+            Mock(stdout=json.dumps({"title": "TikTok sample", "extractor": "TikTok"})),
+            None,
+        )
+        response = app.test_client().post("/video-info", json={"url": self.url})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["title"], "TikTok sample")
+        public_player.assert_not_called()
+
+    @patch("server.fetch_tiktok_player_metadata")
+    @patch("server.run_yt_dlp_with_clients", side_effect=RuntimeError("Extractor unavailable"))
+    def test_video_info_tries_public_player_after_yt_dlp_fails(self, run_yt_dlp, public_player):
+        url = "https://www.tiktok.com/@sune.ae/video/7542284447299669262"
+        public_player.return_value = {"title": "Public player sample", "extractor": "TikTok"}
+        response = app.test_client().post("/video-info", json={"url": url})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["title"], "Public player sample")
+        run_yt_dlp.assert_called_once()
+        public_player.assert_called_once_with(url)
 
 
 if __name__ == "__main__":

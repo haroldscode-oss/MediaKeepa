@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from modal.exception import AuthError
 from PIL import Image
 
 
@@ -104,6 +105,24 @@ class BackgroundRemoverTests(unittest.TestCase):
             f"/api/background-remover/file/{job_id}/another-file.png"
         )
         self.assertEqual(denied.status_code, 404)
+
+    def test_auto_runs_cpu_when_modal_credentials_are_missing(self):
+        payload = png_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            input_path = os.path.join(directory, "input.png")
+            with open(input_path, "wb") as image:
+                image.write(payload)
+            with (
+                patch.object(server, "BACKGROUND_REMOVER_BACKEND", "auto"),
+                patch.object(server, "BACKGROUND_REMOVER_CONTROL_PLANE_URL", ""),
+                patch.object(server, "run_modal_background_removal", side_effect=AuthError("Token missing")),
+                patch.object(server, "run_cpu_background_removal", return_value=payload) as cpu,
+                patch.object(server, "complete_background_remover_job") as complete,
+            ):
+                server.run_background_removal("job", input_path, "input.png")
+
+        cpu.assert_called_once_with(payload)
+        complete.assert_called_once_with("job", payload, "input.png", "local-u2netp")
 
 
 if __name__ == "__main__":

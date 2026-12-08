@@ -476,7 +476,7 @@ export function AudioSeparatorPage() {
                     <div className="h-2 overflow-hidden rounded-full bg-muted">
                       <motion.div className="h-full rounded-full bg-foreground" animate={{ width: `${progress}%` }} transition={{ duration: 0.25 }} />
                     </div>
-                    <p className="text-xs text-muted-foreground">Quality-first vocal separation uses a specialist GPU model and may take a moment while the GPU starts.</p>
+                    <p className="text-xs text-muted-foreground">Longer tracks and CPU processing can take several minutes.</p>
                   </motion.div>
                 ) : status?.status === "error" ? (
                   <motion.div key="error" initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="rounded-xl border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive">

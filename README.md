@@ -1,11 +1,10 @@
 # MediaKeepa
 
-MediaKeepa is a responsive web application for downloading, processing, and operating media compute from one interface. The current build includes four operational tools:
+MediaKeepa is a responsive web application for downloading and processing media:
 
 - **Media Downloader** — inspect a supported URL and download video, audio, images, or captions with yt-dlp and FFmpeg.
-- **Audio Separator** — separate an uploaded audio file into lossless Vocals and Music WAV stems with BS-RoFormer on Modal.
-- **Background Remover** — remove an image background with Bria RMBG-2.0 on Modal and download a full-resolution transparent PNG.
-- **Video Enhancer** — preview an exact frame or restore a complete video directly with the official SeedVR2-7B Sharp model on H100/H200-class Modal GPUs.
+- **Audio Separator** — separate an uploaded audio file into lossless Vocals and Music WAV stems. Uses BS-RoFormer when Modal is configured, with Demucs available on CPU.
+- **Background Remover** — remove an image background and download a full-resolution transparent PNG. Uses Bria RMBG-2.0 when Modal is configured, with [U²-Net small](https://github.com/xuebinqin/U-2-Net) available on CPU.
 - **MediaKeepa Compute** — connect Modal workspaces, monitor usage and apps, and manage routed workload bindings from a dedicated MediaKeepa page.
 
 The React interface and Flask API share one origin. It works on desktop and mobile browsers, supports light and dark themes, and is served locally at `http://127.0.0.1:8080` by default.
@@ -34,7 +33,7 @@ Stop both local services with:
 
 ## Performance modes
 
-Choose Economy or Fast directly on the MediaKeepa Compute page. Both use the multi-account Compute pool, keep `min_containers=0`, and scale fully to zero. Economy uses a 60-second idle window. Fast keeps only a recently used Audio Separator, Background Remover, or Video Enhancer worker ready briefly, then turns it off.
+Choose Economy or Fast directly on the MediaKeepa Compute page. Both use the multi-account Compute pool, keep `min_containers=0`, and scale fully to zero. Economy uses a 60-second idle window. Fast briefly keeps a recently used Audio Separator or Background Remover worker ready before scaling it down.
 
 ## Quality configuration
 

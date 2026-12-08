@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify, send_from_directory, send_file, Response
+from flask import Flask, request, jsonify, send_from_directory, send_file, Response, abort
 from flask_cors import CORS
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -1365,8 +1365,7 @@ def run_audio_separation(job_id, input_path):
             print(f"Could not clean audio separator upload {input_path}: {exc}")
 
 
-# Image-only Background Remover. Access to the self-hosted RMBG-2.0 weights is
-# enforced by Hugging Face's gated repository and its accepted model terms.
+# Bria RMBG-2.0 on Modal, with U²-Net on CPU when Modal is unconfigured.
 BACKGROUND_REMOVER_MAX_BYTES = 20 * 1024 * 1024
 BACKGROUND_REMOVER_MAX_DIMENSION = 16000
 BACKGROUND_REMOVER_MAX_PIXELS = 64_000_000
@@ -1406,6 +1405,8 @@ BACKGROUND_REMOVER_CONTROL_PLANE_ESTIMATED_COST_USD = float(
 BACKGROUND_REMOVER_CONTROL_PLANE_TIMEOUT_SECONDS = int(
     os.environ.get("BACKGROUND_REMOVER_CONTROL_PLANE_TIMEOUT_SECONDS", "300")
 )
+BACKGROUND_REMOVER_CPU_MODEL_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
+BACKGROUND_REMOVER_CPU_MODEL_SHA256 = "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8"
 
 background_remover_jobs = {}
 background_remover_jobs_lock = threading.Lock()
@@ -1505,6 +1506,51 @@ def run_modal_background_removal(image_bytes):
         return get_legacy_modal_background_remover_function().remote(image_bytes)
 
 
+@lru_cache(maxsize=1)
+def get_cpu_background_remover_session():
+    import onnxruntime
+
+    response = requests.get(BACKGROUND_REMOVER_CPU_MODEL_URL, timeout=(5, 30))
+    response.raise_for_status()
+    model = response.content
+    if hashlib.sha256(model).hexdigest() != BACKGROUND_REMOVER_CPU_MODEL_SHA256:
+        raise RuntimeError("Background removal model failed its integrity check.")
+
+    options = onnxruntime.SessionOptions()
+    options.intra_op_num_threads = 2
+    return onnxruntime.InferenceSession(model, sess_options=options, providers=["CPUExecutionProvider"])
+
+
+def run_cpu_background_removal(image_bytes):
+    import numpy as np
+    from PIL import Image, ImageChops, ImageOps
+
+    with Image.open(io.BytesIO(image_bytes)) as source:
+        image = ImageOps.exif_transpose(source).convert("RGBA")
+
+    preview = image.convert("RGB").resize((320, 320), Image.Resampling.LANCZOS)
+    pixels = np.asarray(preview, dtype=np.float32)
+    pixels /= max(1.0, float(pixels.max()))
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    tensor = np.transpose((pixels - mean) / std, (2, 0, 1))[None, ...]
+
+    session = get_cpu_background_remover_session()
+    prediction = session.run(
+        [session.get_outputs()[0].name], {session.get_inputs()[0].name: tensor}
+    )[0][0, 0]
+    minimum, maximum = float(prediction.min()), float(prediction.max())
+    if maximum > minimum:
+        prediction = (prediction - minimum) / (maximum - minimum)
+    alpha = Image.fromarray(np.rint(np.clip(prediction, 0, 1) * 255).astype(np.uint8))
+    alpha = alpha.resize(image.size, Image.Resampling.LANCZOS)
+    image.putalpha(ImageChops.multiply(image.getchannel("A"), alpha))
+
+    output = io.BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
 def run_control_plane_background_removal(image_bytes):
     client = get_background_control_plane_client()
     try:
@@ -1574,8 +1620,8 @@ def run_background_removal(job_id, input_path, original_name):
         image_bytes, width, height = normalize_background_remover_image(input_path)
         update_background_remover_job(job_id, width=width, height=height, progress=30)
 
-        if BACKGROUND_REMOVER_BACKEND not in {"auto", "control-plane", "modal"}:
-            raise RuntimeError("BACKGROUND_REMOVER_BACKEND must be auto, control-plane, or modal.")
+        if BACKGROUND_REMOVER_BACKEND not in {"auto", "control-plane", "modal", "local"}:
+            raise RuntimeError("BACKGROUND_REMOVER_BACKEND must be auto, control-plane, modal, or local.")
 
         result_bytes = None
         processor = None
@@ -1599,13 +1645,25 @@ def run_background_removal(job_id, input_path, original_name):
                 print(f"Background-remover control plane unavailable; trying direct Modal: {exc}")
 
         if result_bytes is None and BACKGROUND_REMOVER_BACKEND in {"auto", "modal"}:
+            import modal
+
             update_background_remover_job(
                 job_id,
                 progress=50,
                 message="Removing the background with RMBG-2.0 on Modal GPU...",
             )
-            result_bytes = run_modal_background_removal(image_bytes)
-            processor = "modal-l4-rmbg-2.0"
+            try:
+                result_bytes = run_modal_background_removal(image_bytes)
+                processor = "modal-l4-rmbg-2.0"
+            except (modal.exception.AuthError, modal.exception.NotFoundError) as exc:
+                if BACKGROUND_REMOVER_BACKEND == "modal":
+                    raise
+                print(f"Direct Modal background removal unavailable; using CPU: {type(exc).__name__}")
+
+        if result_bytes is None and BACKGROUND_REMOVER_BACKEND in {"auto", "local"}:
+            update_background_remover_job(job_id, progress=55, message="Removing the background on CPU…")
+            result_bytes = run_cpu_background_removal(image_bytes)
+            processor = "local-u2netp"
 
         if result_bytes is None:
             raise RuntimeError("No Background Remover backend is configured.")
@@ -1642,223 +1700,6 @@ def activate_compute_pool_routing():
     get_modal_background_remover_service.cache_clear()
     get_legacy_modal_background_remover_function.cache_clear()
 
-
-# Video Enhancer intentionally has no local or wrapper fallback. Every preview
-# and full-video job is routed to MediaKeepa's direct SeedVR2 Modal deployment.
-VIDEO_ENHANCER_WORKER_PROTOCOL = "seedvr2-workspace-v3"
-VIDEO_ENHANCER_MAX_BYTES = 512 * 1024 * 1024
-VIDEO_ENHANCER_PREVIEW_MAX_BYTES = 64 * 1024 * 1024
-VIDEO_ENHANCER_ALLOWED_EXTENSIONS = {"mp4", "mov", "m4v", "mkv", "webm"}
-VIDEO_ENHANCER_CONTROL_PLANE_URL = os.environ.get(
-    "VIDEO_ENHANCER_CONTROL_PLANE_URL",
-    AUDIO_SEPARATOR_CONTROL_PLANE_URL,
-).strip().rstrip("/")
-VIDEO_ENHANCER_CONTROL_PLANE_APPLICATION = os.environ.get(
-    "VIDEO_ENHANCER_CONTROL_PLANE_APPLICATION",
-    "mediakeepa",
-).strip()
-VIDEO_ENHANCER_PREVIEW_WORKLOAD = os.environ.get(
-    "VIDEO_ENHANCER_PREVIEW_WORKLOAD",
-    "enhance-video-preview",
-).strip()
-VIDEO_ENHANCER_FULL_WORKLOAD = os.environ.get(
-    "VIDEO_ENHANCER_FULL_WORKLOAD",
-    "enhance-video",
-).strip()
-VIDEO_ENHANCER_TIMEOUT_SECONDS = int(
-    os.environ.get("VIDEO_ENHANCER_TIMEOUT_SECONDS", str(24 * 60 * 60))
-)
-
-video_enhancer_jobs = {}
-video_enhancer_jobs_lock = threading.Lock()
-video_enhancer_executor = ThreadPoolExecutor(max_workers=2)
-atexit.register(lambda: video_enhancer_executor.shutdown(wait=False))
-
-
-def update_video_enhancer_job(job_id, **changes):
-    with video_enhancer_jobs_lock:
-        job = video_enhancer_jobs.get(job_id)
-        if job is not None:
-            job.update(changes)
-
-
-def video_output_dimensions(width, height):
-    try:
-        parsed_width = int(width)
-        parsed_height = int(height)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("Choose a valid Video Enhancer output resolution.") from exc
-    if parsed_width < 16 or parsed_height < 16 or parsed_width > 3840 or parsed_height > 3840:
-        raise ValueError("Video Enhancer output dimensions must be between 16 and 3,840 pixels per edge.")
-    # Browser-compatible H.264 requires even edges. SeedVR2's stricter
-    # 16-pixel boundary is handled remotely by rendering slightly larger and
-    # applying a lossless exact-size crop.
-    return parsed_width - parsed_width % 2, parsed_height - parsed_height % 2
-
-
-def estimate_video_enhancement_cost(duration_seconds, output_width, output_height, preview=False):
-    if preview:
-        return 1.50
-    try:
-        duration = max(1.0, min(float(duration_seconds), 24 * 60 * 60))
-    except (TypeError, ValueError):
-        duration = 60.0
-    pixel_ratio = max(0.25, (output_width * output_height) / (1920 * 1080))
-    # This is a conservative routing estimate, not a charge. The final Modal
-    # bill remains based on the actual per-second Hopper GPU runtime.
-    return round(max(2.0, min(1000.0, duration * 0.286 * pixel_ratio)), 2)
-
-
-def video_enhancer_settings(form):
-    model = str(form.get("model") or "sharp").strip().lower()
-    if model not in {"sharp", "natural"}:
-        raise ValueError("Choose either the SeedVR2 7B Sharp or 7B Natural model.")
-    output_quality = str(form.get("output_quality") or "maximum").strip().lower()
-    if output_quality not in {"maximum", "high", "balanced", "compact"}:
-        raise ValueError("Choose a valid Video Enhancer output quality.")
-
-    controls = {}
-    for name in ("detail", "denoise", "compression_repair", "sharpen", "grain"):
-        try:
-            value = int(form.get(name) or 0)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Video Enhancer {name.replace('_', ' ')} must be a whole number.") from exc
-        if value < 0 or value > 100:
-            raise ValueError(f"Video Enhancer {name.replace('_', ' ')} must be between 0 and 100.")
-        controls[name] = value
-
-    try:
-        seed = int(form.get("seed") or 666)
-        cfg_scale = float(form.get("cfg_scale") or 1.0)
-        cfg_rescale = float(form.get("cfg_rescale") or 0.0)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("Choose valid advanced SeedVR2 values.") from exc
-    if seed < 0 or seed > 2_147_483_647:
-        raise ValueError("The SeedVR2 seed must be between 0 and 2,147,483,647.")
-    if not 0.0 <= cfg_scale <= 3.0:
-        raise ValueError("SeedVR2 CFG strength must be between 0 and 3.")
-    if not 0.0 <= cfg_rescale <= 1.0:
-        raise ValueError("SeedVR2 CFG rescale must be between 0 and 1.")
-
-    raw_fps = str(form.get("output_fps") or "").strip()
-    try:
-        output_fps = float(raw_fps) if raw_fps else None
-    except ValueError as exc:
-        raise ValueError("Choose a valid output frame rate.") from exc
-    if output_fps is not None and not 1.0 <= output_fps <= 120.0:
-        raise ValueError("Output frame rate must be between 1 and 120 FPS.")
-
-    return {
-        "model": model,
-        "preserve_source_color": str(form.get("preserve_source_color") or "true").lower()
-        in {"1", "true", "yes", "on"},
-        "seed": seed,
-        "cfg_scale": cfg_scale,
-        "cfg_rescale": cfg_rescale,
-        "output_quality": output_quality,
-        "output_fps": output_fps,
-        **controls,
-    }
-
-
-def validate_video_result(result_bytes, kind):
-    if not isinstance(result_bytes, bytes) or not result_bytes:
-        raise RuntimeError("Video Enhancer returned an empty result.")
-    if kind == "preview":
-        if not result_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-            raise RuntimeError("Video Enhancer returned an invalid preview image.")
-    elif b"ftyp" not in result_bytes[:64]:
-        raise RuntimeError("Video Enhancer returned an invalid MP4 video.")
-    return result_bytes
-
-
-def run_video_enhancer_job(
-    job_id, input_path, kind, output_width, output_height, duration_seconds=0, settings=None
-):
-    try:
-        settings = settings or video_enhancer_settings({})
-        model_label = "SeedVR2 7B Sharp" if settings["model"] == "sharp" else "SeedVR2 7B Natural"
-        if not VIDEO_ENHANCER_CONTROL_PLANE_URL:
-            raise RuntimeError("MediaKeepa Compute is required for Video Enhancer.")
-        update_video_enhancer_job(
-            job_id,
-            status="processing",
-            progress=12,
-            message=f"Routing {model_label} to the best available Modal account...",
-        )
-        input_bytes = Path(input_path).read_bytes()
-        client = get_modal_control_plane_client()
-        client.health()
-        is_preview = kind == "preview"
-        estimated_cost = estimate_video_enhancement_cost(
-            duration_seconds,
-            output_width,
-            output_height,
-            preview=is_preview,
-        )
-        submitted = client.run_binary(
-            VIDEO_ENHANCER_CONTROL_PLANE_APPLICATION,
-            VIDEO_ENHANCER_PREVIEW_WORKLOAD if is_preview else VIDEO_ENHANCER_FULL_WORKLOAD,
-            input_bytes,
-            keyword="frame_bytes" if is_preview else "video_bytes",
-            filename="selected-frame.png" if is_preview else "source-video.mp4",
-            content_type="image/png" if is_preview else "video/mp4",
-            kwargs={
-                "output_width": output_width,
-                "output_height": output_height,
-                "worker_protocol": VIDEO_ENHANCER_WORKER_PROTOCOL,
-                **settings,
-            },
-            estimated_cost_usd=estimated_cost,
-            timeout_seconds=2700 if is_preview else VIDEO_ENHANCER_TIMEOUT_SECONDS,
-            result_filename="mediakeepa-preview.png" if is_preview else "mediakeepa-enhanced.mp4",
-            result_content_type="image/png" if is_preview else "video/mp4",
-        )
-        update_video_enhancer_job(
-            job_id,
-            progress=28,
-            message=(
-                f"Enhancing the selected frame with {model_label}..."
-                if is_preview
-                else f"Restoring the full video with {model_label} on four Hopper GPUs. This quality-first job can take a while..."
-            ),
-            compute_run_id=submitted.id,
-            estimated_cost=estimated_cost,
-        )
-        run = client.wait(
-            submitted.id,
-            timeout=(2700 if is_preview else VIDEO_ENHANCER_TIMEOUT_SECONDS) + 180,
-        )
-        if run.status.lower() != "succeeded":
-            raise RuntimeError(run.error or f"Modal Compute run {run.id} ended as {run.status}.")
-        result = validate_video_result(client.download_artifact(run, timeout=30 * 60), kind)
-        filename = f"{job_id}_{'preview.png' if is_preview else 'enhanced.mp4'}"
-        destination = Path(temp_downloads_path) / filename
-        destination.write_bytes(result)
-        update_video_enhancer_job(
-            job_id,
-            status="completed",
-            progress=100,
-            message="Enhanced preview ready." if is_preview else "Enhanced video ready.",
-            preview_url=f"/api/video-enhancer/file/{job_id}/{filename}",
-            download_url=f"/api/video-enhancer/file/{job_id}/{filename}?download=1",
-            allowed_files={filename},
-            width=output_width,
-            height=output_height,
-        )
-    except Exception as exc:
-        print(f"Video Enhancer job {job_id} failed: {exc}")
-        update_video_enhancer_job(
-            job_id,
-            status="error",
-            progress=0,
-            message=str(exc),
-        )
-    finally:
-        try:
-            Path(input_path).unlink(missing_ok=True)
-        except OSError as exc:
-            print(f"Could not clean Video Enhancer upload {input_path}: {exc}")
 
 # Clean up any leftover files from previous runs on startup (always run this)
 try:
@@ -1998,29 +1839,12 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
         last_user_message = "Unable to download this video. Please try a different link."
         success = False
         successful_client = None
-
-        if not is_image_format and is_tiktok_url(url):
-            try:
-                download_progress[session_id]['message'] = 'Downloading through TikTok player...'
-                download_tiktok_player_media(
-                    session_id,
-                    url,
-                    format_type,
-                    quality,
-                    cache_entry,
-                )
-                success = True
-                successful_client = "tiktok-player-api"
-                print("TikTok player fallback download succeeded")
-            except Exception as player_error:
-                print(f"TikTok player fallback download failed; trying yt-dlp: {player_error}")
+        player_download_path = None
 
         import select
         import sys
 
         for idx, client in enumerate(clients):
-            if success:
-                break
             command = build_yt_dlp_command(base_command, url, client)
             client_label = client or "default"
 
@@ -2148,6 +1972,15 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
             if idx < len(clients) - 1:
                 continue
 
+        if not success and not is_image_format and is_tiktok_url(url):
+            try:
+                download_progress[session_id]['message'] = 'Trying the TikTok public player…'
+                player_download_path = download_tiktok_player_media(session_id, url, format_type, quality, cache_entry)
+                success = True
+                print("TikTok player fallback download succeeded")
+            except Exception as player_error:
+                print(f"TikTok player fallback download failed: {player_error}")
+
         if not success:
             if retry_count < MAX_RETRIES:
                 should_retry = any(x in last_error_lower for x in ['403', 'forbidden', 'timeout', 'connection', 'network'])
@@ -2204,7 +2037,10 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
             file_extension = "mp4"  # Default fallback
         
         # Find the downloaded file (it will have the session_id prefix)
-        downloaded_files = glob.glob(os.path.join(temp_downloads_path, f"{session_id}_*"))
+        downloaded_files = (
+            [player_download_path] if player_download_path
+            else glob.glob(os.path.join(temp_downloads_path, f"{session_id}_*"))
+        )
         print(f"Looking for files: {temp_downloads_path}\\{session_id}_*")
         print(f"Found files: {downloaded_files}")
         
@@ -2352,6 +2188,8 @@ def serve_index(path):
         # Serve existing static asset
         return send_from_directory(DIST_FOLDER, path.replace("\\", "/"))
 
+    if path.rstrip("/") not in {"", "downloader", "audio-separator", "background-remover", "compute"} and not path.startswith("legal/"):
+        abort(404)
     return send_from_directory(DIST_FOLDER, 'index.html')
 
 @app.route("/sw.js")
@@ -2528,122 +2366,6 @@ def background_remover_file(job_id, filename):
         mimetype="image/png",
     )
 
-
-def _start_video_enhancer_job(kind):
-    field_name = "frame" if kind == "preview" else "video"
-    maximum_bytes = VIDEO_ENHANCER_PREVIEW_MAX_BYTES if kind == "preview" else VIDEO_ENHANCER_MAX_BYTES
-    upload = request.files.get(field_name)
-    if upload is None or not upload.filename:
-        message = "Choose an exact video frame to preview." if kind == "preview" else "Choose a video to enhance."
-        return jsonify({"status": "error", "message": message}), 400
-
-    safe_name = secure_filename(upload.filename)
-    extension = safe_name.rsplit(".", 1)[-1].lower() if "." in safe_name else ""
-    if kind == "preview":
-        if extension != "png":
-            return jsonify({"status": "error", "message": "Preview frames must be PNG images."}), 400
-    elif extension not in VIDEO_ENHANCER_ALLOWED_EXTENSIONS:
-        return jsonify({
-            "status": "error",
-            "message": "Use an MP4, MOV, M4V, MKV, or WebM video.",
-        }), 400
-
-    try:
-        output_width, output_height = video_output_dimensions(
-            request.form.get("output_width"),
-            request.form.get("output_height"),
-        )
-        duration_seconds = float(request.form.get("duration") or 0)
-        if duration_seconds < 0 or duration_seconds > 24 * 60 * 60:
-            raise ValueError("Videos must be 24 hours or shorter.")
-        settings = video_enhancer_settings(request.form)
-    except ValueError as exc:
-        return jsonify({"status": "error", "message": str(exc)}), 400
-
-    job_id = uuid.uuid4().hex
-    input_path = Path(temp_downloads_path) / f"{job_id}_{kind}_input.{extension}"
-    upload.save(input_path)
-    file_size = input_path.stat().st_size
-    if file_size == 0:
-        input_path.unlink(missing_ok=True)
-        return jsonify({"status": "error", "message": "The uploaded media is empty."}), 400
-    if file_size > maximum_bytes:
-        input_path.unlink(missing_ok=True)
-        message = "Preview frames must be 64 MB or smaller." if kind == "preview" else "Videos must be 512 MB or smaller."
-        return jsonify({"status": "error", "message": message}), 413
-
-    with video_enhancer_jobs_lock:
-        video_enhancer_jobs[job_id] = {
-            "status": "queued",
-            "progress": 5,
-            "message": "Your enhancement is queued for SeedVR2 processing.",
-            "created_at": time.time(),
-            "kind": kind,
-            "width": output_width,
-            "height": output_height,
-            "settings": settings,
-            "allowed_files": set(),
-        }
-    video_enhancer_executor.submit(
-        run_video_enhancer_job,
-        job_id,
-        str(input_path),
-        kind,
-        output_width,
-        output_height,
-        duration_seconds,
-        settings,
-    )
-    return jsonify({"status": "queued", "job_id": job_id}), 202
-
-
-@app.route("/api/video-enhancer/preview", methods=["POST"])
-@limiter.limit("20 per hour")
-def start_video_enhancer_preview():
-    if request.content_length and request.content_length > VIDEO_ENHANCER_PREVIEW_MAX_BYTES + (1024 * 1024):
-        return jsonify({"status": "error", "message": "Preview frames must be 64 MB or smaller."}), 413
-    return _start_video_enhancer_job("preview")
-
-
-@app.route("/api/video-enhancer", methods=["POST"])
-@limiter.limit("10 per hour")
-def start_video_enhancer():
-    if request.content_length and request.content_length > VIDEO_ENHANCER_MAX_BYTES + (1024 * 1024):
-        return jsonify({"status": "error", "message": "Videos must be 512 MB or smaller."}), 413
-    return _start_video_enhancer_job("full")
-
-
-@app.route("/api/video-enhancer/status/<job_id>")
-@limiter.exempt
-def video_enhancer_status(job_id):
-    with video_enhancer_jobs_lock:
-        job = video_enhancer_jobs.get(job_id)
-        if job is None:
-            return jsonify({"status": "error", "message": "Video enhancement job not found."}), 404
-        public_job = {
-            key: value
-            for key, value in job.items()
-            if key not in {"allowed_files", "created_at"}
-        }
-    return jsonify(public_job)
-
-
-@app.route("/api/video-enhancer/file/<job_id>/<filename>")
-@limiter.exempt
-def video_enhancer_file(job_id, filename):
-    with video_enhancer_jobs_lock:
-        job = video_enhancer_jobs.get(job_id)
-        allowed_files = set(job.get("allowed_files", set())) if job else set()
-        kind = job.get("kind") if job else None
-    if filename not in allowed_files:
-        return jsonify({"status": "error", "message": "Enhanced media not found."}), 404
-    return send_from_directory(
-        temp_downloads_path,
-        filename,
-        as_attachment=request.args.get("download") == "1",
-        conditional=True,
-        mimetype="image/png" if kind == "preview" else "video/mp4",
-    )
 
 @app.route("/download", methods=["POST"])
 @limiter.limit("50 per minute")  # 50 downloads/min = plenty for real users, blocks bots
@@ -2944,51 +2666,30 @@ def video_info():
         print(f"\n=== FETCHING VIDEO INFO ===")
         print(f"URL: {url}")
 
-        used_client = None
-        result = None
-        video_data = None
-        tiktok_player_error = None
-
-        # TikTok's public webpage challenge changes frequently and can fail in
-        # an otherwise up-to-date yt-dlp build. Its embed player is both faster
-        # and the same source used by MediaKeepa's direct download path, so use
-        # it first and keep yt-dlp as the compatibility fallback.
-        if is_tiktok_url(url):
+        try:
+            result, used_client = run_yt_dlp_with_clients(
+                base_command,
+                url,
+                log_prefix="video info",
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            video_data = json.loads(result.stdout)
+            if used_client:
+                print(f"🎯 Using YouTube client: {used_client}")
+        except (RuntimeError, subprocess.TimeoutExpired) as extractor_error:
+            if not is_tiktok_url(url):
+                raise
+            print(f"TikTok yt-dlp metadata unavailable; trying the public player: {extractor_error}")
             try:
                 video_data = fetch_tiktok_player_metadata(url)
                 print("TikTok player metadata succeeded")
             except TikTokPlayerUnavailable as exc:
-                tiktok_player_error = exc
-                print(f"TikTok player metadata unavailable; trying yt-dlp: {exc}")
-
-        if video_data is None:
-            try:
-                result, used_client = run_yt_dlp_with_clients(
-                    base_command,
-                    url,
-                    log_prefix="video info",
-                    capture_output=True,
-                    text=True,
-                    timeout=20  # Increased timeout for YouTube
-                )
-            except RuntimeError as yt_dlp_error:
-                if tiktok_player_error is not None:
-                    raise tiktok_player_error from yt_dlp_error
-                raise
-        
-        if result is not None and result.returncode != 0:
-            print(f"ERROR: yt-dlp failed: {result.stderr}")
-            return jsonify({
-                "status": "error",
-                "message": "Failed to fetch media info"
-            }), 500
-        if used_client:
-            print(f"🎯 Using YouTube client: {used_client}")
-        
-        # Parse JSON output when yt-dlp supplied the metadata. TikTok player
-        # metadata is already normalized to the same shape.
-        if video_data is None:
-            video_data = json.loads(result.stdout)
+                print(f"TikTok public player metadata unavailable: {exc}")
+                raise TikTokPlayerUnavailable(
+                    "TikTok didn't return playable media for this link. Check that the post is public and try again."
+                ) from exc
         
         # Extract thumbnail URL - USE DIRECT URL FOR SPEED (except Instagram)
         thumbnail_url = video_data.get("thumbnail", "")

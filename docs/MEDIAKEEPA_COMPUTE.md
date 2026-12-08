@@ -10,7 +10,7 @@ http://127.0.0.1:8080/compute/
 
 - Add your Hugging Face access token once under **Hugging Face model access**.
 - Select **Add Account** for each Modal account you want MediaKeepa to use and paste only that account's Modal API token command.
-- MediaKeepa creates the required Modal secret, deploys its GPU workers in the currently selected performance mode, prepares the image and video models, and links every tool automatically.
+- MediaKeepa creates the required Modal secret, deploys the GPU workers in the selected performance mode, prepares the background removal model, and links both tools automatically.
 - There is no separate Modal connection for each tool.
 - For each Economy/Compute job, MediaKeepa considers only accounts that are connected, healthy, bound to the tool, deployed, and have enough known credit.
 - MediaKeepa tries the eligible account with the highest remaining credit first.
@@ -41,8 +41,6 @@ MediaKeepa completes the following automatically without changing your active Mo
 
 - **Audio Separator** -> `mediakeepa-audio-separator.separate_audio`
 - **Background Remover** -> `mediakeepa-background-remover.remove_background`
-- **Video Enhancer Preview** -> `mediakeepa-video-enhancer.enhance_preview` on 1x H100/H200
-- **Video Enhancer** -> `mediakeepa-video-enhancer.enhance_video` on 4x H100/H200
 
 Adding another account reuses the saved Hugging Face token automatically and appends the Modal account to the pool. It does not replace an existing account. Adding a fresh token for an already-connected Modal workspace updates that existing account instead of creating a duplicate.
 
@@ -62,7 +60,7 @@ Official Modal references:
 Credential connection, workload linkage, and worker deployment are separate facts. Compute checks all three and reports them per account and tool:
 
 - **Ready**: the account is healthy, its balance is known and sufficient, the workload link exists, and the expected Modal app appears deployed.
-- **Setting up**: the account is already connected while MediaKeepa deploys that worker in the background. Audio Separator and Background Remover can become ready before the larger Video Enhancer checkpoint finishes preparing.
+- **Setting up**: the account is connected and MediaKeepa is deploying that worker in the background.
 - **Setup failed**: background deployment needs attention. The account card shows the error; use **Add Account** with the same credentials to retry safely.
 - **Deployment needed**: the token and workload link are present, but the expected Modal app was not found in that account.
 - **Balance unavailable** or **Insufficient credit**: the account cannot currently be selected automatically.

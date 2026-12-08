@@ -6,7 +6,6 @@ import {
   CheckCircle,
   ClockCounterClockwise,
   Cpu,
-  FilmSlate,
   Image as ImageIcon,
   LinkSimple,
   LockKey,
@@ -52,11 +51,11 @@ type ComputeAccount = {
   creditRemaining?: number | null
   apps?: ModalApp[]
   errors?: string[]
-  setupStatus?: "setting-up" | "ready" | "failed" | "outdated"
+  setupStatus?: "setting-up" | "ready" | "failed"
   setupStage?: string
   setupError?: string | null
   setupUpdatedAt?: string | null
-  setupTools?: Record<string, "setting-up" | "ready" | "failed" | "outdated">
+  setupTools?: Record<string, "setting-up" | "ready" | "failed">
 }
 
 type ComputeStatus = {
@@ -69,7 +68,6 @@ type Performance = {
   alwaysOn: boolean
   audio: { gpu: string; minimumContainers: number; idleSeconds: number }
   background: { gpu: string; minimumContainers: number; idleSeconds: number }
-  video?: { previewGpu: string; fullGpu: string; minimumContainers: number; idleSeconds: number }
 }
 type HuggingFaceAccess = { configured: boolean; updatedAt?: string }
 
@@ -109,21 +107,12 @@ const tools = [
     appName: "mediakeepa-background-remover",
     estimatedCost: 0.05,
   },
-  {
-    slug: "enhance-video",
-    label: "Video Enhancer",
-    icon: FilmSlate,
-    appName: "mediakeepa-video-enhancer",
-    estimatedCost: 2,
-  },
 ] as const
 
 const extractCredential = (text: string) => ({
   tokenId: text.match(/--token-id(?:=|\s+)["']?(ak-[A-Za-z0-9_-]+)/i)?.[1] || text.match(/(?:^|\s)(ak-[A-Za-z0-9_-]+)(?:\s|$)/i)?.[1],
   tokenSecret: text.match(/--token-secret(?:=|\s+)["']?(as-[A-Za-z0-9_-]+)/i)?.[1] || text.match(/(?:^|\s)(as-[A-Za-z0-9_-]+)(?:\s|$)/i)?.[1],
 })
-
-const jobTool = (job: ComputeJob) => tools.find((tool) => tool.slug === (job.workloadSlug === "enhance-video-preview" ? "enhance-video" : job.workloadSlug)) || tools[0]
 
 function statusStyle(status: string) {
   const value = status.toLowerCase()
@@ -201,7 +190,6 @@ export function ComputePage() {
   const [formError, setFormError] = useState("")
   const [submitting, setSubmitting] = useState(false)
   const [removingId, setRemovingId] = useState("")
-  const [settingUpId, setSettingUpId] = useState("")
   const [applyingMode, setApplyingMode] = useState(false)
   const previousSetupStatuses = useRef<Record<string, string>>({})
 
@@ -228,7 +216,8 @@ export function ComputePage() {
       if (!huggingFaceResponse.ok) throw new Error(huggingFaceResult.error || "Could not read Hugging Face model access")
       setStatus(statusResult)
       setCatalog(catalogResult)
-      setJobs(jobsResult.jobs || [])
+      const recentJobs: ComputeJob[] = jobsResult.jobs || []
+      setJobs(recentJobs.filter((job) => tools.some((tool) => tool.slug === job.workloadSlug)))
       setPerformance(performanceResult)
       setHuggingFaceAccess(huggingFaceResult)
     } catch (error) {
@@ -262,9 +251,6 @@ export function ComputePage() {
       if (setupTool === "ready") return { ready: true, label: "Ready" }
       return { ready: false, label: "Setup failed" }
     }
-    if (account.setupStatus === "outdated") {
-      if (tool.slug === "enhance-video") return { ready: false, label: "Update required" }
-    }
     if (!isBound(account.id, tool.slug)) return { ready: false, label: "Link missing" }
     if (account.health === "not-refreshed") return { ready: false, label: "Checking" }
     if (!["healthy", "degraded"].includes(account.health || "")) return { ready: false, label: "Connection issue" }
@@ -275,7 +261,7 @@ export function ComputePage() {
   }, [isBound])
 
   const highestCreditId = useMemo(() => [...accounts]
-    .filter((account) => account.creditRemaining != null && !["setting-up", "failed", "outdated"].includes(account.setupStatus || "") && ["healthy", "degraded"].includes(account.health || ""))
+    .filter((account) => account.creditRemaining != null && !["setting-up", "failed"].includes(account.setupStatus || "") && ["healthy", "degraded"].includes(account.health || ""))
     .sort((left, right) => (right.creditRemaining || 0) - (left.creditRemaining || 0))[0]?.id, [accounts])
 
   const totalJobPages = Math.max(1, Math.ceil(jobs.length / JOBS_PER_PAGE))
@@ -400,25 +386,6 @@ export function ComputePage() {
       toast.error(error instanceof Error ? error.message : "Could not remove this Modal account")
     } finally {
       setRemovingId("")
-    }
-  }
-
-  const setupExistingAccount = async (account: ComputeAccount) => {
-    setSettingUpId(account.id)
-    try {
-      const response = await fetch("/compute/api/accounts/provision-existing", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accountId: account.id }),
-      })
-      const result = await response.json()
-      if (!response.ok) throw new Error(result.error || "Could not set up the latest MediaKeepa tools")
-      toast.success(result.message)
-      await load(false)
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not set up the latest MediaKeepa tools")
-    } finally {
-      setSettingUpId("")
     }
   }
 
@@ -547,7 +514,6 @@ export function ComputePage() {
             </div>
             <div className="grid gap-3">
               {accounts.map((account) => {
-                const needsVideoSetup = account.setupStatus === "outdated" || (account.setupStatus !== "setting-up" && !appIsDeployed(account, "mediakeepa-video-enhancer"))
                 return (
                 <Card key={account.id}>
                   <CardContent className="space-y-4 p-5 sm:p-6">
@@ -560,16 +526,15 @@ export function ComputePage() {
                           <div className="flex flex-wrap items-center gap-2">
                             <h3 className="truncate font-semibold">{account.label}</h3>
                             {account.id === highestCreditId && account.setupStatus !== "setting-up" && <Badge variant="outline">Highest credit</Badge>}
-                            <Badge variant="outline" className={cn("gap-1", account.setupStatus === "ready" && ["healthy", "degraded"].includes(account.health || "") && "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-300", account.setupStatus === "outdated" && "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200", account.setupStatus === "failed" && "border-destructive/20 bg-destructive/10 text-destructive")}>
-                              {account.setupStatus === "setting-up" ? <ArrowClockwise size={13} className="animate-spin" /> : account.setupStatus === "failed" || account.setupStatus === "outdated" ? <WarningCircle size={13} weight="fill" /> : ["healthy", "degraded"].includes(account.health || "") ? <CheckCircle size={13} weight="fill" /> : <WarningCircle size={13} weight="fill" />}
-                              {account.setupStatus === "setting-up" ? "Setting up" : account.setupStatus === "failed" ? "Setup failed" : account.setupStatus === "outdated" ? "Update required" : ["healthy", "degraded"].includes(account.health || "") ? "Verified" : account.health === "not-refreshed" ? "Checking" : "Attention needed"}
+                            <Badge variant="outline" className={cn("gap-1", account.setupStatus === "ready" && ["healthy", "degraded"].includes(account.health || "") && "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-300", account.setupStatus === "failed" && "border-destructive/20 bg-destructive/10 text-destructive")}>
+                              {account.setupStatus === "setting-up" ? <ArrowClockwise size={13} className="animate-spin" /> : account.setupStatus === "failed" ? <WarningCircle size={13} weight="fill" /> : ["healthy", "degraded"].includes(account.health || "") ? <CheckCircle size={13} weight="fill" /> : <WarningCircle size={13} weight="fill" />}
+                              {account.setupStatus === "setting-up" ? "Setting up" : account.setupStatus === "failed" ? "Setup failed" : ["healthy", "degraded"].includes(account.health || "") ? "Verified" : account.health === "not-refreshed" ? "Checking" : "Attention needed"}
                             </Badge>
                           </div>
-                          <p className="truncate text-sm text-muted-foreground">{account.setupStatus === "setting-up" ? account.setupStage || "Setting up in the background" : account.setupStatus === "failed" ? "Setup needs attention" : account.setupStatus === "outdated" ? account.setupStage || "Video Enhancer update required" : formatCredit(account.creditRemaining)}{account.workspaceName ? ` · Modal workspace: ${account.workspaceName}` : ""}</p>
+                          <p className="truncate text-sm text-muted-foreground">{account.setupStatus === "setting-up" ? account.setupStage || "Setting up in the background" : account.setupStatus === "failed" ? "Setup needs attention" : formatCredit(account.creditRemaining)}{account.workspaceName ? ` · Modal workspace: ${account.workspaceName}` : ""}</p>
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
-                        {needsVideoSetup && <Button variant="outline" size="sm" onClick={() => void setupExistingAccount(account)} disabled={settingUpId === account.id} className="gap-2"><FilmSlate size={16} weight="fill" />{settingUpId === account.id ? "Starting..." : account.setupStatus === "outdated" ? "Update Video Enhancer" : "Set up Video Enhancer"}</Button>}
                         <AlertDialog>
                         <AlertDialogTrigger asChild><Button variant="ghost" size="sm" disabled={account.setupStatus === "setting-up"} className="w-fit gap-2 text-destructive hover:text-destructive"><Trash size={16} /> Remove</Button></AlertDialogTrigger>
                         <AlertDialogContent>
@@ -632,7 +597,7 @@ export function ComputePage() {
                     </TableHeader>
                     <TableBody>
                       {paginatedJobs.map((job) => {
-                        const tool = jobTool(job)
+                        const tool = tools.find((item) => item.slug === job.workloadSlug) || tools[0]
                         const Icon = tool.icon
                         const duration = formatDuration(job.durationSeconds)
                         const submitted = formatJobDate(job.submittedAt)

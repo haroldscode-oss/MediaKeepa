@@ -192,4 +192,4 @@ npm run build
 
 ## Not implemented yet
 
-The repository's broader product vision has included transcription, Cloud HandBrake, video enhancement, and a lawful web-torrent client. Those are not part of the current operational UI/API snapshot and should be treated as future work until implemented and validated.
+The repository's broader product vision has included transcription, Cloud HandBrake, and a lawful web-torrent client. Those are outside the current UI and API.

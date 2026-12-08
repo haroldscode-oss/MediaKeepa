@@ -2,8 +2,10 @@
 flask-cors==6.0.1
 Flask-Limiter==4.0.0
 requests==2.32.5
-yt-dlp[default,curl-cffi]==2026.8.4.234419.dev0
+yt-dlp[default,curl-cffi]==2026.12.6
 gunicorn==23.0.0
 audio-separator[cpu]==0.44.5
 modal==1.5.3
 Pillow==12.3.0
+numpy==2.4.6
+onnxruntime==1.32.0
