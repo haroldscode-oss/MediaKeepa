@@ -1042,12 +1042,12 @@ function DownloaderPage() {
                 transition={{ duration: 0.4 }}
                 className="space-y-6"
               >
-                <Card className="overflow-hidden border-2">
-                  <div className="flex flex-col gap-4 p-5 sm:flex-row">
+                <Card className="overflow-hidden border-2 lg:py-0">
+                  <div className="flex flex-col gap-4 p-5 sm:flex-row lg:items-center">
                     <img
                       src={videoInfo.thumbnail}
                       alt={videoInfo.title}
-                      className="h-auto w-auto max-h-[min(24rem,50svh)] max-w-full shrink-0 self-center rounded-lg object-contain sm:max-w-[45%] sm:self-start"
+                      className="h-auto w-auto max-h-[min(24rem,50svh)] max-w-full shrink-0 self-center rounded-lg object-contain sm:max-w-[45%] sm:max-lg:self-start lg:max-h-[min(10rem,50svh)] lg:max-w-64"
                     />
                     <div className="min-w-0 flex-1 space-y-1 wrap-break-word">
                       <h2 className="font-semibold text-lg leading-snug">{videoInfo.title}</h2>
