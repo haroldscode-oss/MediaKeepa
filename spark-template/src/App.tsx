@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, type CSSProperties } from "react"
+import { useState, useEffect, useRef } from "react"
 import { BrowserRouter as Router, Routes, Route, useLocation } from "react-router-dom"
 import { motion, AnimatePresence } from "framer-motion"
 import { Input } from "@/components/ui/input"
@@ -132,7 +132,6 @@ function DownloaderPage() {
   const [url, setUrl] = useState("")
   const [isLoading, setIsLoading] = useState(false)
   const [videoInfo, setVideoInfo] = useState<VideoInfo | null>(null)
-  const [previewSize, setPreviewSize] = useState(100)
   const [selectedFormat, setSelectedFormat] = useState<FormatType | null>(null)
   const [selectedQuality, setSelectedQuality] = useState<Quality | null>(null)
   const [selectedBitrate, setSelectedBitrate] = useState<Bitrate | null>(null)
@@ -1043,40 +1042,20 @@ function DownloaderPage() {
                 transition={{ duration: 0.4 }}
                 className="space-y-6"
               >
-                <div className="space-y-2">
-                  <div className="hidden items-center justify-end gap-3 text-sm text-muted-foreground lg:flex">
-                    <label htmlFor="desktop-preview-size">Preview size</label>
-                    <input
-                      id="desktop-preview-size"
-                      type="range"
-                      min={50}
-                      max={300}
-                      step={5}
-                      value={previewSize}
-                      aria-valuetext={`${previewSize}%`}
-                      onChange={(event) => setPreviewSize(event.currentTarget.valueAsNumber)}
-                      className="h-6 w-36 cursor-pointer accent-foreground"
+                <Card className="overflow-hidden border-2 lg:py-0">
+                  <div className="flex flex-col gap-4 p-5 sm:flex-row lg:items-center">
+                    <img
+                      src={videoInfo.thumbnail}
+                      alt={videoInfo.title}
+                      className="h-auto w-auto max-h-[min(24rem,50svh)] max-w-full shrink-0 self-center rounded-lg object-contain sm:max-w-[45%] sm:max-lg:self-start lg:max-h-[min(14.5rem,72.5svh)] lg:max-w-[min(23.2rem,75%)]"
                     />
-                    <span aria-hidden="true" className="w-12 text-right tabular-nums">{previewSize}%</span>
-                  </div>
-                  <Card
-                    className="overflow-hidden border-2 lg:py-0"
-                    style={{ "--desktop-preview-scale": previewSize / 100 } as CSSProperties}
-                  >
-                    <div className="flex flex-col gap-4 p-5 sm:flex-row lg:items-center">
-                      <img
-                        src={videoInfo.thumbnail}
-                        alt={videoInfo.title}
-                        className="h-auto w-auto max-h-[min(24rem,50svh)] max-w-full shrink-0 self-center rounded-lg object-contain sm:max-w-[45%] sm:max-lg:self-start lg:max-h-[calc(min(10rem,50svh)*var(--desktop-preview-scale))] lg:max-w-[min(calc(16rem*var(--desktop-preview-scale)),75%)]"
-                      />
-                      <div className="min-w-0 flex-1 space-y-1 wrap-break-word">
-                        <h2 className="font-semibold text-lg leading-snug">{videoInfo.title}</h2>
-                        <p className="text-sm text-muted-foreground">{videoInfo.channel}</p>
-                        <p className="text-xs text-muted-foreground">{videoInfo.duration}</p>
-                      </div>
+                    <div className="min-w-0 flex-1 space-y-1 wrap-break-word">
+                      <h2 className="font-semibold text-lg leading-snug">{videoInfo.title}</h2>
+                      <p className="text-sm text-muted-foreground">{videoInfo.channel}</p>
+                      <p className="text-xs text-muted-foreground">{videoInfo.duration}</p>
                     </div>
-                  </Card>
-                </div>
+                  </div>
+                </Card>
 
                 <Tabs 
                   defaultValue={
