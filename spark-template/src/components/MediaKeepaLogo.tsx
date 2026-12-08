@@ -27,7 +27,7 @@ export function MediaKeepaLogo() {
           }, 500);
         }
       }}
-      className="flex items-center gap-2"
+      className="flex items-center gap-1 @[20.5rem]:gap-1.5 @[22rem]:gap-2"
     >
       <motion.div
         className="flex items-center justify-center logo-icon cursor-pointer"
@@ -35,9 +35,9 @@ export function MediaKeepaLogo() {
         transition={{ duration: 0.5 }}
         onClick={handleClick}
       >
-        <Video weight="fill" size={32} className="size-8" style={{ color: '#8B5CF6' }} />
+        <Video weight="fill" size={32} className="size-6 @[20.5rem]:size-7 @[22rem]:size-8" style={{ color: '#8B5CF6' }} />
       </motion.div>
-      <span className="text-2xl font-bold text-foreground tracking-tight">
+      <span className="text-lg font-bold tracking-tight whitespace-nowrap text-foreground @[20.5rem]:text-xl @[22rem]:text-2xl">
         MediaKeepa
       </span>
     </motion.div>
