@@ -1043,13 +1043,13 @@ function DownloaderPage() {
                 className="space-y-6"
               >
                 <Card className="overflow-hidden border-2">
-                  <div className="flex flex-col sm:flex-row gap-4 p-5">
+                  <div className="flex flex-col gap-4 p-5 sm:flex-row">
                     <img
                       src={videoInfo.thumbnail}
                       alt={videoInfo.title}
-                      className="w-full sm:w-40 h-24 object-cover rounded-lg"
+                      className="h-auto w-auto max-h-[min(24rem,50svh)] max-w-full shrink-0 self-center rounded-lg object-contain sm:max-w-[45%] sm:self-start"
                     />
-                    <div className="flex-1 space-y-1">
+                    <div className="min-w-0 flex-1 space-y-1 wrap-break-word">
                       <h2 className="font-semibold text-lg leading-snug">{videoInfo.title}</h2>
                       <p className="text-sm text-muted-foreground">{videoInfo.channel}</p>
                       <p className="text-xs text-muted-foreground">{videoInfo.duration}</p>
