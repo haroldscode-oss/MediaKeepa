@@ -24,7 +24,7 @@ import secrets
 import atexit
 import base64
 import shutil
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 # Keep status logging reliable on Windows hosts whose console defaults to cp1252.
 for stream in (sys.stdout, sys.stderr):
@@ -141,7 +141,7 @@ YOUTUBE_PLAYER_CLIENTS = [
     "web_embedded",
     "web_safari",
 ]
-YOUTUBE_SIGN_IN_MESSAGE = "YouTube requires sign-in for requests from this server. The hosted downloader needs an authorized YouTube session."
+YOUTUBE_SIGN_IN_MESSAGE = "YouTube requires sign-in for requests from this server. Downloads for this link are unavailable in MediaKeepa."
 FACEBOOK_SIGN_IN_MESSAGE = "Facebook requires sign-in to view this video. To download with MediaKeepa, use a Facebook link that plays while signed out."
 YOUTUBE_JS_RUNTIME = os.environ.get("YT_DLP_JS_RUNTIME", "node").strip()
 YOUTUBE_REMOTE_COMPONENT = os.environ.get(
@@ -336,14 +336,75 @@ def is_youtube_sign_in_error(output):
     return "sign in to confirm" in detail and "bot" in detail
 
 
+def fetch_public_youtube_preview(url):
+    if not is_youtube_url(url):
+        return None
+
+    parsed = urlparse(url)
+    path = parsed.path.strip("/").split("/")
+    if parsed.hostname == "youtu.be" and len(path) == 1:
+        video_id = path[0]
+    elif path == ["watch"]:
+        video_id = parse_qs(parsed.query).get("v", [""])[0]
+    elif len(path) == 2 and path[0] in {"shorts", "embed", "live"}:
+        video_id = path[1]
+    else:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        return None
+
+    watch_url = f"https://www.youtube.com/watch?v={video_id}"
+    try:
+        response = requests.get(
+            "https://www.youtube.com/oembed",
+            params={"url": watch_url, "format": "json"},
+            timeout=(3, 5),
+            allow_redirects=False,
+        )
+        if response.status_code != 200:
+            return None
+        preview = response.json()
+    except (requests.RequestException, ValueError):
+        return None
+
+    if not isinstance(preview, dict) or preview.get("type") != "video":
+        return None
+    title = preview.get("title")
+    thumbnail = preview.get("thumbnail_url")
+    author = preview.get("author_name")
+    if not isinstance(title, str) or not title.strip():
+        return None
+    if not isinstance(thumbnail, str) or not thumbnail.startswith("https://i.ytimg.com/"):
+        return None
+
+    return {
+        "status": "success",
+        "title": title,
+        "uploader": author if isinstance(author, str) else "",
+        "thumbnail": thumbnail,
+        "hasThumbnail": True,
+        "mediaType": "video",
+        "availableFormats": {"video": False, "audio": False, "image": False},
+        "extractor": "youtube",
+        "downloadUnavailable": {"message": YOUTUBE_SIGN_IN_MESSAGE, "watchUrl": watch_url},
+    }
+
+
+def youtube_authentication_response():
+    return jsonify({
+        "status": "error",
+        "code": "youtube_sign_in_required",
+        "message": YOUTUBE_SIGN_IN_MESSAGE,
+        "retryable": False,
+    }), 503
+
+
 def run_yt_dlp_with_clients(base_args, url, preferred_clients=None, log_prefix="yt-dlp", **kwargs):
     """Try yt-dlp with multiple player clients, returning (result, client_used)."""
     youtube = is_youtube_url(url)
     clients = (preferred_clients or YOUTUBE_PLAYER_CLIENTS) if youtube else [None]
 
     last_result = None
-    youtube_requires_sign_in = False
-
     for client in clients:
         command = build_yt_dlp_command(base_args, url, client)
         client_label = client or "default"
@@ -361,8 +422,6 @@ def run_yt_dlp_with_clients(base_args, url, preferred_clients=None, log_prefix="
             return result, client
 
         stderr_text = (result.stderr or "").strip()
-        if youtube and is_youtube_sign_in_error(stderr_text):
-            youtube_requires_sign_in = True
         if stderr_text:
             print(f"⚠️ {log_prefix}: client '{client_label}' failed: {stderr_text}")
         else:
@@ -370,9 +429,8 @@ def run_yt_dlp_with_clients(base_args, url, preferred_clients=None, log_prefix="
 
         if is_facebook_sign_in_error(stderr_text):
             raise FacebookAuthenticationRequired(FACEBOOK_SIGN_IN_MESSAGE)
-
-    if youtube_requires_sign_in:
-        raise YouTubeAuthenticationRequired(YOUTUBE_SIGN_IN_MESSAGE)
+        if youtube and is_youtube_sign_in_error(stderr_text):
+            raise YouTubeAuthenticationRequired(YOUTUBE_SIGN_IN_MESSAGE)
 
     client_summary = ", ".join((client or "default") for client in clients)
     detail = summarize_yt_dlp_failure(
@@ -1876,7 +1934,6 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
         clients = preferred_clients or [None]
         last_error_lower = ""
         last_user_message = "Unable to download this video. Please try a different link."
-        youtube_requires_sign_in = False
         success = False
         successful_client = None
         player_download_path = None
@@ -1978,7 +2035,10 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
                 )
                 return
             if is_youtube_url(url) and is_youtube_sign_in_error(process_output):
-                youtube_requires_sign_in = True
+                download_progress[session_id].update(
+                    status="error", message=YOUTUBE_SIGN_IN_MESSAGE, progress=0,
+                )
+                return
             technical_error = ""
             for line in all_output:
                 line_lower = line.lower()
@@ -2030,9 +2090,7 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
                 print(f"TikTok player fallback download failed: {player_error}")
 
         if not success:
-            if youtube_requires_sign_in:
-                last_user_message = YOUTUBE_SIGN_IN_MESSAGE
-            elif retry_count < MAX_RETRIES:
+            if retry_count < MAX_RETRIES:
                 should_retry = any(x in last_error_lower for x in ['403', 'forbidden', 'timeout', 'connection', 'network'])
 
                 if should_retry:
@@ -2710,7 +2768,6 @@ def video_info():
     
     try:
         # Use yt-dlp to get video info in JSON format (FAST - no download)
-        # For YouTube, use tv client which doesn't require authentication
         base_command = [YTDLP_CMD, "--dump-json", "--no-download", "--no-playlist"]
 
         print(f"\n=== FETCHING VIDEO INFO ===")
@@ -3060,12 +3117,11 @@ def video_info():
             "status": "error",
             "message": "Request timed out"
         }), 500
-    except YouTubeAuthenticationRequired as e:
-        return jsonify({
-            "status": "error",
-            "message": str(e),
-            "retryable": False,
-        }), 503
+    except YouTubeAuthenticationRequired:
+        preview = fetch_public_youtube_preview(url)
+        if preview is not None:
+            return jsonify(preview)
+        return youtube_authentication_response()
     except TikTokPlayerUnavailable as e:
         print(f"TikTok player unavailable: {e}")
         return jsonify({
@@ -3136,6 +3192,8 @@ def get_video_url():
 
     except FacebookAuthenticationRequired:
         return facebook_authentication_response()
+    except YouTubeAuthenticationRequired:
+        return youtube_authentication_response()
     except subprocess.TimeoutExpired:
         return jsonify({
             "status": "error",

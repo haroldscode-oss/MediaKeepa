@@ -118,6 +118,7 @@ type VideoInfo = {
   availableQualities?: Quality[]
   availableBitrates?: Bitrate[]
   extractor?: string
+  downloadUnavailable?: { message: string; watchUrl: string }
 }
 
 type DownloadProgress = {
@@ -285,7 +286,7 @@ function DownloaderPage() {
           video: data.availableFormats.video || false,
           audio: data.availableFormats.audio || false,
           image: data.availableFormats.image || false,
-          captions: true  // Always show Caption tab - check on-demand when user clicks
+          captions: !data.downloadUnavailable  // Check captions on demand for downloadable media.
         })
         console.log('📋 Available tabs:', data.availableFormats)
         console.log('🎯 Media type:', data.mediaType)
@@ -319,13 +320,14 @@ function DownloaderPage() {
         thumbnail: data.thumbnail?.startsWith('/') 
           ? `${API_URL}${data.thumbnail}` 
           : (data.thumbnail || 'https://via.placeholder.com/800x450'),
-        duration: data.duration || 'Unknown',
+        duration: data.duration || (data.downloadUnavailable ? '' : 'Unknown'),
         channel: data.uploader || 'Unknown',
         mediaType: data.mediaType,
         availableFormats: data.availableFormats,
         availableQualities: data.availableQualities,
         availableBitrates: data.availableBitrates,
-        extractor: data.extractor
+        extractor: data.extractor,
+        downloadUnavailable: data.downloadUnavailable
       })
 
       console.log('Video info loaded successfully:', data.title)
@@ -680,7 +682,7 @@ function DownloaderPage() {
      (isAudioFormat && selectedBitrate) || 
      isImageFormat)
   const shouldShowRecentUrls = !url && !isLoading && !videoInfo && isInputFocused
-  const canStartDownload = Boolean(canDownload && !isDownloading)
+  const canStartDownload = Boolean(canDownload && !isDownloading && !videoInfo?.downloadUnavailable)
 
   const handleCaptionsClick = async () => {
     setCaptionsSelected(true)
@@ -1052,12 +1054,21 @@ function DownloaderPage() {
                     <div className="min-w-0 flex-1 space-y-1 wrap-break-word">
                       <h2 className="font-semibold text-lg leading-snug">{videoInfo.title}</h2>
                       <p className="text-sm text-muted-foreground">{videoInfo.channel}</p>
-                      <p className="text-xs text-muted-foreground">{videoInfo.duration}</p>
+                      {videoInfo.duration && <p className="text-xs text-muted-foreground">{videoInfo.duration}</p>}
                     </div>
                   </div>
                 </Card>
 
-                <Tabs 
+                {videoInfo.downloadUnavailable && (
+                  <p role="status" className="text-sm text-muted-foreground">
+                    {videoInfo.downloadUnavailable.message}{" "}
+                    <a className="font-medium text-foreground underline" href={videoInfo.downloadUnavailable.watchUrl} target="_blank" rel="noopener noreferrer">
+                      Watch on YouTube
+                    </a>
+                  </p>
+                )}
+
+                {!videoInfo.downloadUnavailable && <Tabs
                   defaultValue={
                     availableTabs.video ? "video" : 
                     availableTabs.audio ? "audio" : 
@@ -1247,7 +1258,7 @@ function DownloaderPage() {
                       )}
                     </AnimatePresence>
                   </TabsContent>
-                </Tabs>
+                </Tabs>}
 
                 <AnimatePresence>
                   {canStartDownload && (
