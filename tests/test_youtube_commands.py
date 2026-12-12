@@ -39,7 +39,28 @@ class YouTubeCommandTests(unittest.TestCase):
         self.enterContext(patch.object(server, "ROOT_DIR", Path(folder)))
         self.enterContext(patch.object(server, "temp_downloads_path", folder))
         self.enterContext(patch.object(server, "YOUTUBE_COOKIES_FROM_BROWSER", ""))
+        self.enterContext(patch.object(server, "YOUTUBE_GUEST_CLIENTS", ""))
         self.enterContext(patch.dict(os.environ, YT_COOKIES_FILE=""))
+
+    @patch("server.YOUTUBE_GUEST_CLIENTS", "default,mweb,tv,web_safari,web_embedded")
+    def test_railway_uses_same_signed_out_players_for_info_and_mp4(self):
+        for args in (["--dump-json"], server.youtube_mp4_options(1080)):
+            command = build_yt_dlp_command(["yt-dlp", *args], RADIO_URL)
+            self.assertEqual(command[-3:], [
+                "--extractor-args", "youtube:player_client=default,mweb,tv,web_safari,web_embedded", WATCH_URL,
+            ])
+            self.assertNotIn("--cookies", command)
+            self.assertNotIn("--cookies-from-browser", command)
+
+    @patch("server.YOUTUBE_GUEST_CLIENTS", "default,web_safari")
+    def test_guest_clients_leave_other_extractors_and_explicit_sessions_alone(self):
+        other = build_yt_dlp_command(["yt-dlp"], "https://example.com/watch?v=FQiMmwxM71w")
+        self.assertNotIn("--extractor-args", other)
+        explicit = build_yt_dlp_command(["yt-dlp"], RADIO_URL, "tv")
+        self.assertEqual(explicit.count("--extractor-args"), 1)
+        self.assertIn("youtube:player_client=tv", explicit)
+        (server.ROOT_DIR / "youtube_cookies.txt").touch()
+        self.assertNotIn("--extractor-args", build_yt_dlp_command(["yt-dlp"], RADIO_URL))
 
     def test_radio_link_uses_single_video_and_no_browser_session_by_default(self):
         command = build_yt_dlp_command(["yt-dlp", "--dump-json"], RADIO_URL)
