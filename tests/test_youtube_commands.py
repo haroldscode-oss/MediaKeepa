@@ -40,17 +40,34 @@ class YouTubeCommandTests(unittest.TestCase):
         self.enterContext(patch.object(server, "temp_downloads_path", folder))
         self.enterContext(patch.object(server, "YOUTUBE_COOKIES_FROM_BROWSER", ""))
         self.enterContext(patch.object(server, "YOUTUBE_GUEST_CLIENTS", ""))
+        self.enterContext(patch.object(server, "YOUTUBE_PROVIDER", Path(folder) / "provider"))
         self.enterContext(patch.dict(os.environ, YT_COOKIES_FILE=""))
 
-    @patch("server.YOUTUBE_GUEST_CLIENTS", "default,mweb,tv,web_safari,web_embedded")
+    @patch("server.YOUTUBE_GUEST_CLIENTS", "default,mweb,web_safari,web_embedded")
     def test_railway_uses_same_signed_out_players_for_info_and_mp4(self):
         for args in (["--dump-json"], server.youtube_mp4_options(1080)):
             command = build_yt_dlp_command(["yt-dlp", *args], RADIO_URL)
             self.assertEqual(command[-3:], [
-                "--extractor-args", "youtube:player_client=default,mweb,tv,web_safari,web_embedded", WATCH_URL,
+                "--extractor-args", "youtube:player_client=default,mweb,web_safari,web_embedded", WATCH_URL,
             ])
             self.assertNotIn("--cookies", command)
             self.assertNotIn("--cookies-from-browser", command)
+
+    @patch("server.YOUTUBE_GUEST_CLIENTS", "default,mweb")
+    @patch.dict(os.environ, PRIVATE_SETTING="do-not-forward")
+    def test_guest_provider_is_private_and_only_runs_without_a_session(self):
+        helper = server.YOUTUBE_PROVIDER / "server/build/generate_once.js"
+        helper.parent.mkdir(parents=True)
+        helper.touch()
+        command = build_yt_dlp_command(["yt-dlp", "--dump-json"], RADIO_URL)
+        self.assertIn("youtube:player_client=default,mweb;fetch_pot=always", command)
+        env = server.youtube_process_env(command)
+        self.assertNotIn("PRIVATE_SETTING", env)
+        self.assertIn("--permission", env["NODE_OPTIONS"])
+        (server.ROOT_DIR / "youtube_cookies.txt").touch()
+        configured = build_yt_dlp_command(["yt-dlp", "--dump-json"], RADIO_URL)
+        self.assertIsNone(server.youtube_process_env(configured))
+        self.assertNotIn("--extractor-args", configured)
 
     @patch("server.YOUTUBE_GUEST_CLIENTS", "default,web_safari")
     def test_guest_clients_leave_other_extractors_and_explicit_sessions_alone(self):

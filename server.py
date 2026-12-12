@@ -145,8 +145,9 @@ YOUTUBE_PLAYER_CLIENTS = [
 # sign-in response from its defaults otherwise ends the request immediately.
 YOUTUBE_GUEST_CLIENTS = os.environ.get(
     "YT_DLP_GUEST_CLIENTS",
-    "default,mweb,tv,web_safari,web_embedded" if os.environ.get("RAILWAY_ENVIRONMENT_ID") else "",
+    "default,mweb,web_safari,web_embedded" if os.environ.get("RAILWAY_ENVIRONMENT_ID") else "",
 ).strip()
+YOUTUBE_PROVIDER = ROOT_DIR / ".runtime" / "youtube-provider"
 YOUTUBE_SIGN_IN_MESSAGE = "YouTube requires sign-in for video and audio on this connection."
 YOUTUBE_COOKIE_ERROR_MESSAGE = "MediaKeepa could not read the configured YouTube session. Check the browser profile or refresh the cookies file."
 YOUTUBE_COOKIES_FROM_BROWSER = os.environ.get("YT_COOKIES_FROM_BROWSER", "").strip()
@@ -294,8 +295,6 @@ def inject_youtube_cookies(command, url=None):
         elif YOUTUBE_COOKIES_FROM_BROWSER and youtube_video_id(url):
             # Only the server operator can opt in, and only for a canonical watch URL.
             options += ["--cookies-from-browser", YOUTUBE_COOKIES_FROM_BROWSER]
-        elif YOUTUBE_GUEST_CLIENTS and youtube_video_id(url) and "--extractor-args" not in command:
-            options += ["--extractor-args", f"youtube:player_client={YOUTUBE_GUEST_CLIENTS}"]
     command[idx:idx] = options
     return command
 
@@ -306,7 +305,35 @@ def build_yt_dlp_command(base_args, url, client=None):
     if client and is_youtube_url(url):
         command += ["--extractor-args", f"youtube:player_client={client}"]
     command.append(url)
-    return inject_youtube_cookies(command, url)
+    command = inject_youtube_cookies(command, url)
+    if (YOUTUBE_GUEST_CLIENTS and youtube_video_id(url)
+            and not {"--cookies", "--cookies-from-browser", "--extractor-args"}.intersection(command)):
+        args = f"youtube:player_client={YOUTUBE_GUEST_CLIENTS}"
+        if (YOUTUBE_PROVIDER / "server/build/generate_once.js").is_file():
+            # Ask for guest verification before the player request, not just for media URLs.
+            args += ";fetch_pot=always"
+            command[-1:-1] = ["--extractor-args", f"youtubepot-bgutilscript:server_home={YOUTUBE_PROVIDER / 'server'}"]
+        command[-1:-1] = ["--extractor-args", args]
+    return command
+
+
+def youtube_process_env(command):
+    """Keep the optional guest helper isolated from application secrets and downloads."""
+    if not any(arg.startswith("youtubepot-bgutilscript:") for arg in command):
+        return None
+    cache = YOUTUBE_PROVIDER / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    return {
+        "PATH": os.environ["PATH"],
+        "LANG": "C.UTF-8",
+        "HOME": str(cache),
+        "XDG_CACHE_HOME": str(cache),
+        "PYTHONPATH": str(YOUTUBE_PROVIDER / "plugin"),
+        "NODE_OPTIONS": (
+            f"--permission --allow-fs-read={YOUTUBE_PROVIDER / 'server'} "
+            f"--allow-fs-read={cache} --allow-fs-write={cache}"
+        ),
+    }
 
 
 def summarize_yt_dlp_failure(stderr_text, url, limit=500):
@@ -454,6 +481,8 @@ def run_yt_dlp_with_clients(base_args, url, preferred_clients=None, log_prefix="
         print(f"▶️ {log_prefix}: trying client '{client_label}' for {url[:50]}...")
 
         run_kwargs = dict(kwargs)
+        if env := youtube_process_env(command):
+            run_kwargs["env"] = env
         if run_kwargs.get("text"):
             run_kwargs.setdefault("encoding", "utf-8")
             run_kwargs.setdefault("errors", "replace")
@@ -473,6 +502,9 @@ def run_yt_dlp_with_clients(base_args, url, preferred_clients=None, log_prefix="
         if is_facebook_sign_in_error(stderr_text):
             raise FacebookAuthenticationRequired(FACEBOOK_SIGN_IN_MESSAGE)
         if youtube and (auth_error := youtube_auth_error(stderr_text)):
+            if (auth_error == YOUTUBE_SIGN_IN_MESSAGE and env
+                    and (YOUTUBE_PROVIDER / "cache/bgutil-ytdlp-pot-provider/cache.json").is_file()):
+                auth_error = "YouTube requires sign-in for video and audio from this server, even with guest playback enabled."
             raise YouTubeAuthenticationRequired(auth_error)
 
     client_summary = ", ".join((client or "default") for client in clients)
@@ -2005,6 +2037,7 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
 
             process = subprocess.Popen(
                 command,
+                env=youtube_process_env(command),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
