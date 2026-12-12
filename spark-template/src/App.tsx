@@ -34,6 +34,14 @@ const portSegment = defaultApiPort ? `:${defaultApiPort}` : ""
 const productionBase = `${runtimeUrl.protocol}//${resolvedHost}${portSegment}`
 const API_URL = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? devApiUrl || "" : productionBase)
 
+// The public site only offers a link. It never probes or calls a visitor's local API.
+const isPublicSite = ["www.mediakeepa.com", "mediakeepa.com"].includes(runtimeUrl.hostname)
+const localDownloader = "http://127.0.0.1:8080/downloader"
+const initialVideoId = runtimeUrl.origin + runtimeUrl.pathname === localDownloader
+  ? /^#youtube=([A-Za-z0-9_-]{11})$/.exec(runtimeUrl.hash)?.[1]
+  : undefined
+const initialVideoUrl = initialVideoId ? `https://www.youtube.com/watch?v=${initialVideoId}` : ""
+
 type FormatType = "mp4" | "webm" | "mkv" | "mp3" | "m4a" | "flac" | "jpg" | "png" | "webp"
 type Quality = "8K" | "4K" | "2K" | "1440p" | "1080p" | "720p" | "480p" | "360p" | "240p" | "144p"
 type Bitrate = "320kbps" | "256kbps" | "192kbps" | "160kbps" | "128kbps" | "96kbps" | "64kbps"
@@ -130,7 +138,7 @@ type DownloadProgress = {
 }
 
 function DownloaderPage() {
-  const [url, setUrl] = useState("")
+  const [url, setUrl] = useState(initialVideoUrl)
   const [isLoading, setIsLoading] = useState(false)
   const [videoInfo, setVideoInfo] = useState<VideoInfo | null>(null)
   const [selectedFormat, setSelectedFormat] = useState<FormatType | null>(null)
@@ -300,6 +308,12 @@ function DownloaderPage() {
       // This gives users maximum choice and flexibility
       setAvailableQualities(QUALITY_OPTIONS)
       setAvailableBitrates(BITRATE_OPTIONS)
+
+      if (initialVideoUrl && videoUrl === initialVideoUrl && data.availableFormats?.video) {
+        setSelectedFormat("mp4")
+        const quality = QUALITY_OPTIONS.find(option => data.availableQualities?.includes(option))
+        setSelectedQuality(quality ?? null)
+      }
       
       // Log what was detected (for debugging) but don't limit the UI
       if (data.availableQualities && data.availableQualities.length > 0) {
@@ -675,6 +689,9 @@ function DownloaderPage() {
      (availableTabs.image && isImageFormat))
   const shouldShowRecentUrls = !url && !isLoading && !videoInfo && isInputFocused
   const canStartDownload = Boolean(canDownload && !isDownloading)
+  const localVideoId = isPublicSite && videoInfo?.downloadUnavailable
+    ? /^https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})$/.exec(videoInfo.downloadUnavailable.watchUrl)?.[1]
+    : undefined
 
   const handleCaptionsClick = async () => {
     setCaptionsSelected(true)
@@ -1041,7 +1058,16 @@ function DownloaderPage() {
                         Watch on YouTube
                       </a>
                     </div>
-                    <details>
+                    {localVideoId && (
+                      <p>
+                        For MP4, start MediaKeepa on this computer, then{" "}
+                        <a className="font-medium text-foreground underline" href={`${localDownloader}#youtube=${localVideoId}`} target="_blank" rel="noopener noreferrer">
+                          Open in local MediaKeepa
+                        </a>
+                        . The download uses this computer’s connection.
+                      </p>
+                    )}
+                    {!isPublicSite && <details>
                       <summary className="cursor-pointer">How to enable video and audio</summary>
                       <p className="mt-2">
                         On a private MediaKeepa server, follow{" "}
@@ -1051,7 +1077,7 @@ function DownloaderPage() {
                         . Save the file as <code>youtube_cookies.txt</code> beside <code>server.py</code>, then retry.
                         Keep it private. Anyone with access to the server can use this session.
                       </p>
-                    </details>
+                    </details>}
                   </div>
                 )}
 

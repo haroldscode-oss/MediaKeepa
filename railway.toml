@@ -1,6 +1,5 @@
 [build]
 builder = "nixpacks"
-buildCommand = "python tools/prepare_youtube_provider.py"
 
 [nixpacks]
 nixPkgsArchive = "e05605ec414618eab4a7a6aea8b38f6fbbcc8f08"
