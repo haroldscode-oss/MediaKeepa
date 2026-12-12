@@ -15,6 +15,7 @@ import re
 import json
 from pathlib import Path
 import requests
+import youtube_originals
 import time
 from functools import lru_cache
 import hashlib
@@ -148,6 +149,7 @@ YOUTUBE_GUEST_CLIENTS = os.environ.get(
     "default,tv,android_vr,web_embedded,web_safari" if os.environ.get("RAILWAY_ENVIRONMENT_ID") else "",
 ).strip()
 YOUTUBE_SIGN_IN_MESSAGE = "YouTube requires sign-in for video and audio on this connection."
+YOUTUBE_LIMIT_MESSAGE = "YouTube is temporarily limiting video and audio requests."
 YOUTUBE_GUEST_ONLY = os.environ.get("MEDIAKEEPA_YOUTUBE_GUEST_ONLY") == "1"
 YOUTUBE_COOKIE_ERROR_MESSAGE = "MediaKeepa could not read the configured YouTube session. Check the browser profile or refresh the cookies file."
 YOUTUBE_COOKIES_FROM_BROWSER = os.environ.get("YT_COOKIES_FROM_BROWSER", "").strip()
@@ -357,6 +359,8 @@ def is_youtube_sign_in_error(output):
 def youtube_auth_error(output):
     if is_youtube_sign_in_error(output):
         return YOUTUBE_SIGN_IN_MESSAGE
+    if re.search(r"^ERROR:.*(?:HTTP (?:Error )?429\b|too many requests|rate.limit(?:ed| reached))", output, re.I | re.M):
+        return YOUTUBE_LIMIT_MESSAGE
     if re.search(r"^ERROR:.*(?:cookie database|cookies database|cookies file|decrypt with DPAPI|Netscape format)", output, re.I | re.M):
         return YOUTUBE_COOKIE_ERROR_MESSAGE
     return None
@@ -381,7 +385,7 @@ class YouTubeAccessMonitor:
             if len(self.recent) > 2:
                 self.recent.pop(next(iter(self.recent)))
             if not was_multiple and len(self.recent) == 2:
-                app.logger.warning("YouTube sign-in required for multiple videos. Region unchanged.")
+                app.logger.warning("YouTube limited access to multiple videos. Region unchanged.")
             return len(self.recent) == 2
 
     def media_delivered(self):
@@ -395,54 +399,13 @@ youtube_access = YouTubeAccessMonitor()
 def youtube_unavailable(url, message):
     result = {"message": message, "watchUrl": canonical_video_url(url)}
     video_id = youtube_video_id(url)
-    if message == YOUTUBE_SIGN_IN_MESSAGE and video_id:
+    if message in (YOUTUBE_SIGN_IN_MESSAGE, YOUTUBE_LIMIT_MESSAGE) and video_id:
         result["multipleVideosAffected"] = youtube_access.challenged(video_id)
     return result
 
 
-def fetch_public_youtube_preview(url, message=YOUTUBE_SIGN_IN_MESSAGE):
-    if not youtube_video_id(url):
-        return None
-
-    watch_url = canonical_video_url(url)
-    try:
-        response = requests.get(
-            "https://www.youtube.com/oembed",
-            params={"url": watch_url, "format": "json"},
-            timeout=(3, 5),
-            allow_redirects=False,
-        )
-        if response.status_code != 200:
-            return None
-        preview = response.json()
-    except (requests.RequestException, ValueError):
-        return None
-
-    if not isinstance(preview, dict) or preview.get("type") != "video":
-        return None
-    title = preview.get("title")
-    thumbnail = preview.get("thumbnail_url")
-    author = preview.get("author_name")
-    if not isinstance(title, str) or not title.strip():
-        return None
-    if not isinstance(thumbnail, str) or not thumbnail.startswith("https://i.ytimg.com/"):
-        return None
-
-    return {
-        "status": "success",
-        "title": title,
-        "uploader": author if isinstance(author, str) else "",
-        "thumbnail": thumbnail,
-        "hasThumbnail": True,
-        "mediaType": "video",
-        "availableFormats": {"video": False, "audio": False, "image": True},
-        "extractor": "youtube",
-        "downloadUnavailable": youtube_unavailable(watch_url, message),
-    }
-
-
 def download_youtube_thumbnail(video_id, extension, output_template):
-    """Download the best public cover without extracting a restricted media stream."""
+    """Save a cover after /download has checked the current audio and video metadata."""
     from PIL import Image
 
     output_path = Path(f"{output_template}.{extension}")
@@ -475,13 +438,20 @@ def download_youtube_thumbnail(video_id, extension, output_template):
 def youtube_authentication_error(url, message):
     error = {
         "status": "error",
-        "code": "youtube_sign_in_required",
+        "code": "youtube_rate_limited" if message == YOUTUBE_LIMIT_MESSAGE else "youtube_sign_in_required",
+        "availableFormats": {"video": False, "audio": False, "image": False},
         "message": message,
         "retryable": False,
     }
     if youtube_video_id(url):
         error["downloadUnavailable"] = youtube_unavailable(url, message)
     return error
+
+
+def youtube_backup(url, reason):
+    if reason not in (YOUTUBE_SIGN_IN_MESSAGE, YOUTUBE_LIMIT_MESSAGE):
+        return None
+    return youtube_originals.lookup(youtube_video_id(url), find_ffmpeg(), temp_downloads_path)
 
 
 def youtube_authentication_response(url, message):
@@ -1900,13 +1870,24 @@ try:
 except Exception as e:
     print(f"⚠️  Startup cleanup warning: {e}")
 
-def perform_download(session_id, url, format_type, quality, output_template, base_command, preferred_clients=None, cache_entry=None, retry_count=0):
+def perform_download(session_id, url, format_type, quality, output_template, base_command, preferred_clients=None, cache_entry=None, retry_count=0, bitrate=None):
     """
     Perform the actual download in a background thread and track progress
     Includes retry logic and detailed error messages
     """
     MAX_RETRIES = 3
     RETRY_DELAY_BASE = 2  # seconds, exponential backoff
+
+    def fail_job(message):
+        # A failed transfer also invalidates the image offer even when the
+        # error is format-specific and another quality may still work.
+        hide_image = bool(youtube_video_id(url))
+        if hide_image and cache_entry:
+            info = cache_entry.get("info", {})
+            info["availableFormats"] = {**info.get("availableFormats", {}), "image": False}
+        download_progress[session_id].update(
+            status="error", message=message, progress=0, imageUnavailable=hide_image,
+        )
     
     try:
         download_progress[session_id]['status'] = 'downloading'
@@ -2027,8 +2008,36 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
         success = False
         successful_client = None
         player_download_path = None
+        original = None
 
-        if youtube_thumbnail_id:
+        def use_backup(reason):
+            nonlocal original, player_download_path
+            original = youtube_backup(url, reason)
+            if not original:
+                return False
+            info = original.info()
+            download_progress[session_id].update(
+                source="original", backupInfo=info, message="Preparing backup copy...", progress=0,
+            )
+            player_download_path = youtube_originals.render(
+                original, find_ffmpeg(), temp_downloads_path, session_id, format_type.lower(),
+                resolve_quality_height(quality), bitrate,
+            )
+            if not player_download_path:
+                return False
+            if cache_entry:
+                cache_entry.update(info=info, backup_reason=reason)
+            return True
+
+        if (cache_entry or {}).get("info", {}).get("source") == "original":
+            # Only a server-side lookup can select a backup. Recheck before use.
+            if not use_backup(cache_entry.get("backup_reason")):
+                error = youtube_authentication_error(url, "The backup copy is unavailable. Please retry.")
+                download_progress[session_id].update(error, progress=0)
+                return
+            success = True
+            clients = []
+        elif youtube_thumbnail_id:
             player_download_path = download_youtube_thumbnail(
                 youtube_thumbnail_id, format_type.lower(), output_template,
             )
@@ -2085,14 +2094,16 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
                 return
             if is_youtube_url(url) and (auth_error := youtube_auth_error(process_output)):
                 error = youtube_authentication_error(url, auth_error)
-                # Keep the title for thumbnails, but never serve the previous
-                # format list on Retry. Only invalidate the snapshot this job used.
+                # A late refusal invalidates the previous format list, including images.
                 if cache_entry and "downloadUnavailable" in error:
                     cache_entry["info"] = {
                         **cache_entry.get("info", {}),
                         "downloadUnavailable": error["downloadUnavailable"],
-                        "availableFormats": {"video": False, "audio": False, "image": True},
+                        "availableFormats": error["availableFormats"],
                     }
+                if not is_image_format and use_backup(auth_error):
+                    success = True
+                    break
                 download_progress[session_id].update(error, progress=0)
                 return
             technical_error = ""
@@ -2167,12 +2178,10 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
                         base_command,
                         preferred_clients,
                         cache_entry,
-                        retry_count
+                        retry_count, bitrate
                     )
 
-            download_progress[session_id]['status'] = 'error'
-            download_progress[session_id]['message'] = last_user_message
-            download_progress[session_id]['progress'] = 0
+            fail_job(last_user_message)
             print(f"❌ Download failed (user message): {last_user_message}")
             return
 
@@ -2214,9 +2223,7 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
         
         if not downloaded_files:
             print("ERROR: File not found after download")
-            download_progress[session_id]['status'] = 'error'
-            download_progress[session_id]['message'] = 'File not found after download'
-            download_progress[session_id]['progress'] = 0
+            fail_job('File not found after download')
             return
         
         # For image formats, filter to only get the actual image file (not .webp.part or other temp files)
@@ -2245,8 +2252,10 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
             print(f"🔧 Fixed extension: {original_filename}")
         
         # Fetch the real title from metadata to preserve spaces
-        if youtube_thumbnail_id:
-            # A title lookup through yt-dlp would repeat the sign-in challenge.
+        if original:
+            title = original.title
+        elif youtube_thumbnail_id:
+            # Avoid another yt-dlp request for an image.
             title = (cache_entry or {}).get("info", {}).get("title") or youtube_thumbnail_id
         else:
             title = resolve_media_title(url, cache_entry)
@@ -2269,7 +2278,7 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
             os.rename(original_file, sanitized_file_path)
             print(f"📦 Final filename: {sanitized_filename}")
         
-        if not is_image_format and youtube_video_id(url):
+        if not original and not is_image_format and youtube_video_id(url):
             youtube_access.media_delivered()
 
         # Publish the filename and size together so a poll cannot see a partial result.
@@ -2289,9 +2298,7 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
         
     except Exception as e:
         print(f"ERROR in download thread: {str(e)}")
-        download_progress[session_id]['status'] = 'error'
-        download_progress[session_id]['message'] = str(e)
-        download_progress[session_id]['progress'] = 0
+        fail_job(str(e))
         
         # Clean up error progress data after 1 minute
         def cleanup_error_progress():
@@ -2598,6 +2605,17 @@ def download():
     else:
         print(f"⚠️ Download cache miss for {url[:50]}...")
 
+    if is_youtube_url(url) and format_type.lower() in {"png", "webp", "jpg", "jpeg"}:
+        # A public cover is not evidence of access to the media. Require a
+        # successful lookup for this canonical video in the current worker.
+        info = (cache_entry or {}).get("info", {})
+        formats = info.get("availableFormats", {})
+        if info.get("downloadUnavailable") or not all(formats.get(k) for k in ("video", "audio", "image")):
+            return jsonify({
+                "status": "error", "code": "youtube_media_unavailable",
+                "message": "Check video and audio availability before requesting an image.",
+            }), 409
+
     try:
         # Generate unique session ID for this download
         session_id = str(uuid.uuid4())[:8]
@@ -2721,7 +2739,8 @@ def download():
         else:
             download_thread = threading.Thread(
                 target=perform_download,
-                args=(session_id, url, format_type, quality, output_template, base_command, preferred_clients, cache_entry)
+                args=(session_id, url, format_type, quality, output_template, base_command, preferred_clients, cache_entry),
+                kwargs={"bitrate": data.get("bitrate")},
             )
             download_thread.daemon = True
             download_thread.start()
@@ -2814,7 +2833,7 @@ def video_info():
                 print(f"✓ Using cached data for: {url[:50]}...")
             
             # Only return cached data if thumbnail is valid
-            if thumbnail_valid and not cached_info.get("downloadUnavailable"):
+            if thumbnail_valid and not cached_info.get("downloadUnavailable") and cached_info.get("source") != "original":
                 return jsonify(cached_info)
         else:
             # Cache expired, remove it
@@ -3084,6 +3103,17 @@ def video_info():
                 "image": bool(video_data.get("thumbnail"))
             }
         
+        if youtube_video_id(url):
+            # YouTube may return only storyboards, or a single type of stream.
+            # Do not infer playable media just from the platform name.
+            streams = [*formats, *requested_formats, video_data]
+            def has_track(codec):
+                return any(track.get(codec) not in (None, "", "none", "None") for track in streams)
+
+            available_formats["video"] = has_track("vcodec")
+            available_formats["audio"] = has_track("acodec")
+            available_formats["image"] = bool(local_thumbnail and available_formats["video"] and available_formats["audio"])
+
         # Extract music/audio metadata if available
         track = video_data.get("track") or video_data.get("alt_title")
         artist = video_data.get("artist") or video_data.get("creator")
@@ -3172,12 +3202,15 @@ def video_info():
             "message": "Request timed out"
         }), 500
     except YouTubeAuthenticationRequired as exc:
-        preview = fetch_public_youtube_preview(url, str(exc))
-        if preview is not None:
-            # Retain the title for image downloads, but always recheck media access on retry.
-            video_cache[cache_key] = {"timestamp": time.time(), "info": preview}
-            return jsonify(preview)
-        return youtube_authentication_response(url, str(exc))
+        reason = str(exc)
+        error = youtube_authentication_error(url, reason)
+        video_cache.pop(cache_key, None)
+        original = youtube_backup(url, reason)
+        if not original:
+            return jsonify(error), 503
+        info = original.info()
+        video_cache[cache_key] = {"timestamp": time.time(), "info": info, "backup_reason": reason}
+        return jsonify(info)
     except TikTokPlayerUnavailable as e:
         print(f"TikTok player unavailable: {e}")
         return jsonify({

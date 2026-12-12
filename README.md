@@ -67,13 +67,13 @@ npm run build
 
 ## YouTube downloads
 
-Paste a watch, Shorts, or share link. A link containing a radio mix selects just the linked video. **Image** saves the public thumbnail as PNG, JPG, or WebP independently of video extraction. **Video → MP4** uses FFmpeg to combine video and audio. Without FFmpeg, only MP4 streams that already include audio are eligible.
+Paste a watch, Shorts, or share link. A link containing a radio mix selects just the linked video. **Image** offers PNG, JPG, or WebP only when MediaKeepa detects both video and audio. **Video → MP4** uses FFmpeg to combine video and audio. Without FFmpeg, only MP4 streams that already include audio are eligible.
 
 MediaKeepa uses yt-dlp with [JavaScript challenge support](https://github.com/yt-dlp/yt-dlp/wiki/EJS). On Windows, put Node.js 22 or newer, FFmpeg, and ffprobe on PATH or place their executables beside `yt-dlp.exe`. Other deployments can set `YT_DLP_JS_RUNTIME`, for example `node:/opt/node/bin/node`.
 
 ### If YouTube asks for sign-in
 
-MediaKeepa.com offers **Retry video and audio** and **Watch on YouTube**, with a thumbnail when available. If YouTube requests sign-in for two distinct video IDs in five minutes, the message identifies a wider issue. This signal never changes the Railway region or disables other downloads.
+MediaKeepa.com checks for an [authorized backup copy](docs/YOUTUBE_BACKUP.md) if YouTube asks for verification or rate-limits the request. Without a matching copy, the page offers **Retry video and audio** and **Watch on YouTube**. No image download is offered. Restrictions affecting two distinct video IDs within five minutes trigger a wider warning. This signal never changes the Railway region or disables other downloads.
 
 YouTube can [challenge a server even for public videos](https://github.com/yt-dlp/yt-dlp/issues/15865). Try **Retry video and audio**. If a session is still required, configure it only on a private instance you control. Other users of that instance could use your session. [yt-dlp warns that using an account carries a risk of suspension](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies).
 

@@ -22,13 +22,11 @@ RADIO_URL = WATCH_URL + "&list=RDFQiMmwxM71w&start_radio=1"
 SIGN_IN_ERROR = "ERROR: [youtube] FQiMmwxM71w: Sign in to confirm you’re not a bot."
 
 
-def public_preview():
-    response = Mock(status_code=200)
-    response.json.return_value = {
-        "type": "video", "title": "Example song", "author_name": "Artist",
-        "thumbnail_url": "https://i.ytimg.com/vi/FQiMmwxM71w/hqdefault.jpg",
-    }
-    return response
+def media_result():
+    return Mock(returncode=0, stdout=json.dumps({
+        "id": "FQiMmwxM71w", "title": "Example song", "extractor": "youtube",
+        "formats": [{"vcodec": "h264", "acodec": "none"}, {"acodec": "aac", "vcodec": "none"}],
+    }))
 
 
 class YouTubeCommandTests(unittest.TestCase):
@@ -53,13 +51,12 @@ class YouTubeCommandTests(unittest.TestCase):
     @patch("server.subprocess.run")
     def test_different_public_videos_detect_a_wider_block_without_breaking_ping(self, run, get):
         run.return_value = Mock(returncode=1, stdout="", stderr=SIGN_IN_ERROR)
-        get.return_value = public_preview()
         client = app.test_client()
         for url, multiple in [(RADIO_URL, False), (WATCH_URL, False),
                               ("https://youtu.be/gu1Ir1-SQKQ", True)]:
             data = client.post("/video-info", json={"url": url}).get_json()
             self.assertEqual(data["downloadUnavailable"]["multipleVideosAffected"], multiple)
-            self.assertTrue(data["availableFormats"]["image"])
+            self.assertFalse(any(data["availableFormats"].values()))
         self.assertEqual(run.call_count, 3)
         self.assertEqual(client.get("/ping").get_json()["status"], "ok")
 
@@ -225,7 +222,7 @@ class YouTubeCommandTests(unittest.TestCase):
     def test_blocked_job_preserves_recovery_and_forces_fresh_metadata(self, run, popen):
         url = "https://www.youtube.com/watch?v=gu1Ir1-SQKQ"
         run.return_value = Mock(returncode=0, stdout=json.dumps({
-            "id": "gu1Ir1-SQKQ", "title": "Test song", "extractor": "youtube",
+            "id": "gu1Ir1-SQKQ", "title": "Test song", "extractor": "youtube", "vcodec": "avc1", "acodec": "aac",
         }))
         client = app.test_client()
         first = client.post("/video-info", json={"url": url}).get_json()
@@ -246,7 +243,8 @@ class YouTubeCommandTests(unittest.TestCase):
                 self.assertEqual(result["progress"], 0)
                 self.assertEqual(entry["info"]["title"], "Test song")
                 self.assertFalse(entry["info"]["availableFormats"]["video"])
-                self.assertTrue(entry["info"]["availableFormats"]["image"])
+                self.assertFalse(entry["info"]["availableFormats"]["image"])
+                self.assertEqual(client.post("/download", json={"url": url, "format": "png"}).status_code, 409)
                 self.assertEqual(popen.call_args.kwargs["stderr"], server.subprocess.STDOUT)
                 fresh = client.post("/video-info", json={"url": url}).get_json()
                 self.assertNotIn("downloadUnavailable", fresh)
@@ -257,40 +255,42 @@ class YouTubeCommandTests(unittest.TestCase):
 
     @patch("server.requests.get")
     @patch("server.subprocess.run")
-    def test_public_youtube_preview_when_extractor_requires_sign_in(self, run, get):
-        run.return_value = Mock(
-            returncode=1, stdout="", stderr="ERROR: [youtube] Sign in to confirm you’re not a bot."
-        )
-        thumbnail = "https://i.ytimg.com/vi/YE7VzlLtp-4/hqdefault.jpg"
-        get.return_value = Mock(status_code=200)
-        get.return_value.json.return_value = {
-            "type": "video", "title": "Big Buck Bunny", "author_name": "Blender",
-            "thumbnail_url": thumbnail,
-        }
-        watch_url = "https://www.youtube.com/watch?v=YE7VzlLtp-4"
-
-        for url in (watch_url, "https://youtu.be/YE7VzlLtp-4?t=2", "https://www.youtube.com/shorts/YE7VzlLtp-4"):
+    def test_blocked_lookup_never_offers_or_serves_a_thumbnail(self, run, get):
+        run.return_value = Mock(returncode=1, stdout="", stderr=SIGN_IN_ERROR)
+        client = app.test_client()
+        for url in (WATCH_URL, "https://youtu.be/FQiMmwxM71w?t=2", "https://www.youtube.com/shorts/FQiMmwxM71w"):
             with self.subTest(url=url):
-                response = app.test_client().post("/video-info", json={"url": url})
-                self.assertEqual(response.status_code, 200)
+                response = client.post("/video-info", json={"url": url})
+                self.assertEqual(response.status_code, 503)
                 data = response.get_json()
-                self.assertEqual(data["title"], "Big Buck Bunny")
-                self.assertEqual(data["thumbnail"], thumbnail)
-                self.assertEqual(data["uploader"], "Blender")
-                self.assertEqual(data["availableFormats"], {"video": False, "audio": False, "image": True})
-                self.assertEqual(data["downloadUnavailable"]["watchUrl"], watch_url)
-                self.assertEqual(get.call_args.args[0], "https://www.youtube.com/oembed")
-                self.assertEqual(get.call_args.kwargs["params"]["url"], watch_url)
+                self.assertFalse(any(data["availableFormats"].values()))
+                self.assertNotIn("thumbnail", data)
+                self.assertEqual(data["downloadUnavailable"]["watchUrl"], WATCH_URL)
+                for fmt in ("png", "jpg", "webp", "jpeg"):
+                    blocked = client.post("/download", json={"url": url, "format": fmt})
+                    self.assertEqual(blocked.status_code, 409)
+                    self.assertNotIn("session_id", blocked.get_json())
+        get.assert_not_called()
+        self.assertFalse(server.download_progress)
+
+    @patch("server.subprocess.run")
+    def test_incomplete_track_list_disables_images(self, run):
+        client = app.test_client()
+        for track in ({"acodec": "aac", "vcodec": "none"}, {"vcodec": "avc1", "acodec": "none"}):
+            server.video_cache.clear()
+            run.return_value = Mock(returncode=0, stdout=json.dumps({
+                "id": "FQiMmwxM71w", "extractor": "youtube", "formats": [track],
+            }))
+            data = client.post("/video-info", json={"url": RADIO_URL}).get_json()
+            self.assertFalse(data["availableFormats"]["image"])
+            self.assertEqual(client.post("/download", json={"url": WATCH_URL, "format": "png"}).status_code, 409)
 
     @patch("server.requests.get")
     @patch("server.subprocess.run")
     def test_retry_rechecks_access_and_uses_cookie_file_added_after_sign_in(self, run, get):
-        get.return_value = public_preview()
         run.side_effect = [
             Mock(returncode=1, stdout="", stderr=SIGN_IN_ERROR),
-            Mock(returncode=0, stdout=json.dumps({
-                "id": "FQiMmwxM71w", "extractor": "youtube", "title": "Example song",
-            })),
+            media_result(),
         ]
         client = app.test_client()
         first = client.post("/video-info", json={"url": RADIO_URL}).get_json()
@@ -307,21 +307,19 @@ class YouTubeCommandTests(unittest.TestCase):
 
     @patch("server.requests.get")
     @patch("server.subprocess.run")
-    def test_unreadable_browser_cookies_keep_public_preview_and_hide_profile_details(self, run, get):
+    def test_unreadable_browser_cookies_hide_profile_details_and_downloads(self, run, get):
         run.return_value = Mock(returncode=1, stdout="", stderr="ERROR: could not find firefox cookies database in private-profile")
-        get.return_value = public_preview()
         response = app.test_client().post("/video-info", json={"url": RADIO_URL})
-        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.status_code, 503)
         self.assertNotIn("private-profile", response.get_data(as_text=True))
-        self.assertTrue(response.get_json()["availableFormats"]["image"])
+        self.assertFalse(response.get_json()["availableFormats"]["image"])
         run.assert_called_once()
 
     @patch("server.subprocess.Popen")
     @patch("server.requests.get")
     @patch("server.subprocess.run")
-    def test_real_image_conversion_after_public_preview_does_not_run_yt_dlp_again(self, run, get, popen):
-        run.return_value = Mock(returncode=1, stdout="", stderr=SIGN_IN_ERROR)
-        get.return_value = public_preview()
+    def test_real_image_conversion_only_after_complete_media_lookup(self, run, get, popen):
+        run.return_value = media_result()
         client = app.test_client()
         client.post("/video-info", json={"url": RADIO_URL})
         source = io.BytesIO()
@@ -360,7 +358,7 @@ class YouTubeCommandTests(unittest.TestCase):
     def test_successful_youtube_extraction_keeps_download_options(self, run, get):
         url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
         run.return_value = Mock(returncode=0, stdout=json.dumps({
-            "id": "jNQXAC9IVRw", "title": "Public video", "extractor": "youtube",
+            "id": "jNQXAC9IVRw", "title": "Public video", "extractor": "youtube", "vcodec": "avc1", "acodec": "aac",
         }))
 
         response = app.test_client().post("/video-info", json={"url": url})

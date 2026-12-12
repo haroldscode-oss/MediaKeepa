@@ -117,9 +117,8 @@ const TOAST_IDS = {
 
 type YouTubeBlock = { message: string; watchUrl: string; multipleVideosAffected?: boolean }
 
-function YouTubeRecovery({ blocked, thumbnail, retry, busy }: {
+function YouTubeRecovery({ blocked, retry, busy }: {
   blocked: YouTubeBlock
-  thumbnail: boolean
   retry: () => void
   busy: boolean
 }) {
@@ -131,7 +130,6 @@ function YouTubeRecovery({ blocked, thumbnail, retry, busy }: {
     <div className="space-y-2 text-sm text-muted-foreground">
       <p role="status">
         {isLoopback ? blocked.message : publicMessage}
-        {thumbnail && " You can still download the thumbnail."}
       </p>
       <div className="flex flex-wrap gap-x-4 gap-y-2 font-medium text-foreground">
         <button className="underline disabled:opacity-50" type="button" disabled={busy} onClick={retry}>
@@ -314,8 +312,9 @@ function DownloaderPage() {
 
       const data = await response.json()
       if (lookup.signal.aborted) return
-      if (data.code === "youtube_sign_in_required" && data.downloadUnavailable) {
+      if (data.downloadUnavailable) {
         setVideoInfo(null)
+        setAvailableTabs({ video: false, audio: false, image: false, captions: false })
         setBlockedWithoutPreview(data.downloadUnavailable)
         return
       }
@@ -343,7 +342,7 @@ function DownloaderPage() {
           video: data.availableFormats.video || false,
           audio: data.availableFormats.audio || false,
           image: data.availableFormats.image || false,
-          captions: !data.downloadUnavailable  // Check captions on demand for downloadable media.
+          captions: data.availableFormats.captions !== false
         })
         console.log('📋 Available tabs:', data.availableFormats)
         console.log('🎯 Media type:', data.mediaType)
@@ -356,9 +355,10 @@ function DownloaderPage() {
   setCaptionsSelected(false)
       console.log('Caption tab will be checked on-demand when user clicks it')
 
-      // ALWAYS show ALL qualities and bitrates regardless of detection
-      // This gives users maximum choice and flexibility
-      setAvailableQualities(QUALITY_OPTIONS)
+      const qualities = data.source === "original"
+        ? QUALITY_OPTIONS.filter(option => data.availableQualities?.includes(option))
+        : QUALITY_OPTIONS
+      setAvailableQualities(qualities)
       setAvailableBitrates(BITRATE_OPTIONS)
 
       if (initialVideoUrl && videoUrl === initialVideoUrl && !data.downloadUnavailable) {
@@ -368,18 +368,10 @@ function DownloaderPage() {
         } else if (data.availableFormats?.video) {
           setSelectedFormat(initialVideo)
           const quality = QUALITY_OPTIONS.find(option => data.availableQualities?.includes(option))
-          setSelectedQuality(initialQuality ?? quality ?? null)
+          setSelectedQuality(initialQuality && qualities.includes(initialQuality) ? initialQuality : quality ?? null)
         }
       }
       
-      // Log what was detected (for debugging) but don't limit the UI
-      if (data.availableQualities && data.availableQualities.length > 0) {
-        console.log('🎬 Detected qualities:', data.availableQualities, '(but showing all options)')
-      }
-      if (data.availableBitrates && data.availableBitrates.length > 0) {
-        console.log('🎵 Detected bitrates:', data.availableBitrates, '(but showing all options)')
-      }
-
       // Flask backend returns the data directly (not nested in data.data)
       setVideoInfo({
         title: data.title || 'Untitled Video',
@@ -387,7 +379,7 @@ function DownloaderPage() {
         // Otherwise it's a direct URL (YouTube, etc.)
         thumbnail: data.thumbnail?.startsWith('/') 
           ? `${API_URL}${data.thumbnail}` 
-          : (data.thumbnail || 'https://via.placeholder.com/800x450'),
+          : (data.thumbnail || ''),
         duration: data.duration || (data.downloadUnavailable ? '' : 'Unknown'),
         channel: data.uploader || 'Unknown',
         mediaType: data.mediaType,
@@ -511,6 +503,10 @@ function DownloaderPage() {
 
       // Flask backend returns { status: "started", session_id: "..." }
       if (!response.ok || data.status !== 'started') {
+        if (data.code === 'youtube_media_unavailable') {
+          setAvailableTabs(tabs => ({ ...tabs, image: false }))
+          handleTabChange()
+        }
         throw new Error(data.message || 'Download failed')
       }
 
@@ -545,6 +541,8 @@ function DownloaderPage() {
   }
 
   const pollDownloadProgress = async (sid: string) => {
+    let switchedToBackup = false
+    const lookup = lookupRef.current
     // Clear any existing interval before starting a new one (fixes race condition)
     if (pollIntervalRef.current !== null) {
       clearInterval(pollIntervalRef.current)
@@ -574,6 +572,20 @@ function DownloaderPage() {
         
         if (!response.ok) {
           throw new Error('Failed to get progress')
+        }
+
+        // The primary source can refuse the file after a successful preview.
+        if (data.backupInfo && !switchedToBackup && !lookup?.signal.aborted && data.status !== "error") {
+          switchedToBackup = true
+          const backup = data.backupInfo
+          const sizes = QUALITY_OPTIONS.filter(option => backup.availableQualities.includes(option))
+          setVideoInfo({
+            title: backup.title, channel: backup.uploader, duration: backup.duration, thumbnail: "",
+            availableFormats: backup.availableFormats, availableQualities: sizes, extractor: "youtube"
+          })
+          setAvailableTabs(backup.availableFormats)
+          setAvailableQualities(sizes)
+          setSelectedQuality(previous => previous && sizes.includes(previous) ? previous : null)
         }
 
         // Parse progress data
@@ -707,20 +719,22 @@ function DownloaderPage() {
             clearInterval(pollIntervalRef.current)
             pollIntervalRef.current = null
           }
-          if (data.code === "youtube_sign_in_required" && data.downloadUnavailable) {
+          if (data.downloadUnavailable) {
             // A preview can succeed even when YouTube later refuses the file.
             if (elapsedTimerRef.current !== null) {
               clearInterval(elapsedTimerRef.current)
               elapsedTimerRef.current = null
             }
-            setVideoInfo(previous => previous && { ...previous, downloadUnavailable: data.downloadUnavailable })
-            setAvailableTabs({ video: false, audio: false, captions: false, image: true })
+            setVideoInfo(null)
+            setBlockedWithoutPreview(data.downloadUnavailable)
+            setAvailableTabs({ video: false, audio: false, captions: false, image: false })
             handleTabChange()
             setIsDownloading(false)
             downloadInFlightRef.current = false
             toast.dismiss(TOAST_IDS.downloadStart)
             return
           }
+          if (data.imageUnavailable) setAvailableTabs(tabs => ({ ...tabs, image: false }))
           throw new Error(data.message || 'Download failed')
         }
         
@@ -1081,7 +1095,7 @@ function DownloaderPage() {
 
           <AnimatePresence mode="wait">
             {!isLoading && blockedWithoutPreview && (
-              <YouTubeRecovery key="blocked" blocked={blockedWithoutPreview} thumbnail={false} busy={isDownloading}
+              <YouTubeRecovery key="blocked" blocked={blockedWithoutPreview} busy={isDownloading}
                 retry={() => fetchVideoInfo(url)} />
             )}
             {isLoading && (
@@ -1107,11 +1121,11 @@ function DownloaderPage() {
               >
                 <Card className="overflow-hidden border-2 lg:py-0">
                   <div className="flex flex-col gap-4 p-5 sm:flex-row lg:items-center">
-                    <img
+                    {videoInfo.thumbnail && <img
                       src={videoInfo.thumbnail}
                       alt={videoInfo.title}
                       className="h-auto w-auto max-h-[min(24rem,50svh)] max-w-full shrink-0 self-center rounded-lg object-contain sm:max-w-[45%] sm:max-lg:self-start lg:max-h-[min(12.5rem,62.5svh)] lg:max-w-[min(20rem,75%)]"
-                    />
+                    />}
                     <div className="min-w-0 flex-1 space-y-1 wrap-break-word">
                       <h2 className="font-semibold text-lg leading-snug">{videoInfo.title}</h2>
                       <p className="text-sm text-muted-foreground">{videoInfo.channel}</p>
@@ -1120,13 +1134,7 @@ function DownloaderPage() {
                   </div>
                 </Card>
 
-                {videoInfo.downloadUnavailable && (
-                  <YouTubeRecovery blocked={videoInfo.downloadUnavailable} thumbnail busy={isDownloading}
-                    retry={() => fetchVideoInfo(url)} />
-                )}
-
-                {Object.values(availableTabs).some(Boolean) && <Tabs
-                  key={videoInfo.downloadUnavailable ? "thumbnail" : "formats"}
+                {!videoInfo.downloadUnavailable && Object.values(availableTabs).some(Boolean) && <Tabs
                   defaultValue={
                     initialAudio && url === initialVideoUrl && availableTabs.audio ? "audio" :
                     availableTabs.video ? "video" : 
