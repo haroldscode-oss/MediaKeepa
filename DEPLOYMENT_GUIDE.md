@@ -1,4 +1,6 @@
-# 🚀 MediaKeepa Production Deployment Guide
+# Legacy MediaKeepa deployment notes
+
+For the live Railway service, follow [Railway production deployments](docs/RAILWAY.md). The setup notes below predate the migration. The production app keeps job progress in memory and uses one Gunicorn worker.
 
 **Your Setup:**
 - 💰 Monetization: Monetag (pop-under ads)

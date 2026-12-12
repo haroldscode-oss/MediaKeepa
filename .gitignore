@@ -33,3 +33,6 @@ Thumbs.db
 # Logs
 *.log
 .runtime/
+
+# Local Railway migration state
+.railway/.cac-migration.json

@@ -100,5 +100,5 @@ Browser access is off by default. To disable it, remove the environment variable
 - [Startup and operations](STARTUP.md)
 - [MediaKeepa Compute account guide](docs/MEDIAKEEPA_COMPUTE.md)
 - [Modal-Rotation integration](MODAL_ROTATION_INTEGRATION.md)
-- [Deployment guide](DEPLOYMENT_GUIDE.md)
+- [Railway production deployments](docs/RAILWAY.md)
 - [Security policy](SECURITY.md)
