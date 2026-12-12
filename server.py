@@ -404,12 +404,49 @@ def youtube_unavailable(url, message):
     return result
 
 
+YOUTUBE_COVER_SIZES = ("maxresdefault", "sddefault", "hqdefault", "mqdefault", "default")
+
+
+def public_youtube_cover(url, reason):
+    """Only offer a fallback PNG if YouTube publishes a cover for this exact video."""
+    video_id = youtube_video_id(url)
+    if not video_id or reason not in (YOUTUBE_SIGN_IN_MESSAGE, YOUTUBE_LIMIT_MESSAGE):
+        return None
+    try:
+        response = requests.get(
+            "https://www.youtube.com/oembed",
+            params={"url": canonical_video_url(url), "format": "json"},
+            timeout=(2, 3), allow_redirects=False,
+        )
+        if response.status_code != 200:
+            return None
+        data = response.json()
+    except (requests.RequestException, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("type") != "video":
+        return None
+    thumbnail = data.get("thumbnail_url")
+    title = data.get("title")
+    if not isinstance(title, str) or not title.strip() or not isinstance(thumbnail, str):
+        return None
+    thumbnail = thumbnail.split("?", 1)[0]
+    if thumbnail not in {f"https://i.ytimg.com/vi/{video_id}/{size}.jpg" for size in YOUTUBE_COVER_SIZES}:
+        return None
+    return {
+        "title": title.strip(),
+        "uploader": data.get("author_name") if isinstance(data.get("author_name"), str) else "",
+        "thumbnail": thumbnail,
+        "hasThumbnail": True, "mediaType": "image", "extractor": "youtube",
+        "availableFormats": {"video": False, "audio": False, "captions": False, "image": True},
+    }
+
+
 def download_youtube_thumbnail(video_id, extension, output_template):
-    """Save a cover after /download has checked the current audio and video metadata."""
+    """Convert a public cover without requesting a video or audio stream."""
     from PIL import Image
 
     output_path = Path(f"{output_template}.{extension}")
-    for size in ("maxresdefault", "sddefault", "hqdefault", "mqdefault"):
+    for size in YOUTUBE_COVER_SIZES:
         try:
             response = requests.get(
                 f"https://i.ytimg.com/vi/{video_id}/{size}.jpg",
@@ -2068,14 +2105,15 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
             )
 
             all_output = []
-            for line in process.stdout:
-                all_output.append(line)
-                match = re.match(r"\s*\[download\]\s+([\d.]+)%", line)
-                if match:
-                    progress_value = min(float(match.group(1)), 100)
-                    download_progress[session_id].update(
-                        progress=progress_value, message=f"Downloading... {progress_value:.1f}%",
-                    )
+            with process.stdout:
+                for line in process.stdout:
+                    all_output.append(line)
+                    match = re.match(r"\s*\[download\]\s+([\d.]+)%", line)
+                    if match:
+                        progress_value = min(float(match.group(1)), 100)
+                        download_progress[session_id].update(
+                            progress=progress_value, message=f"Downloading... {progress_value:.1f}%",
+                        )
 
             process.wait()
 
@@ -2094,16 +2132,18 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
                 return
             if is_youtube_url(url) and (auth_error := youtube_auth_error(process_output)):
                 error = youtube_authentication_error(url, auth_error)
-                # A late refusal invalidates the previous format list, including images.
-                if cache_entry and "downloadUnavailable" in error:
-                    cache_entry["info"] = {
-                        **cache_entry.get("info", {}),
-                        "downloadUnavailable": error["downloadUnavailable"],
-                        "availableFormats": error["availableFormats"],
-                    }
                 if not is_image_format and use_backup(auth_error):
                     success = True
                     break
+                # A late refusal invalidates the stream list. Confirm the cover
+                # independently before offering it in the failed job's response.
+                if not is_image_format and (cover := public_youtube_cover(url, auth_error)):
+                    error.update(cover)
+                if cache_entry and "downloadUnavailable" in error:
+                    cache_entry["info"] = {**cache_entry.get("info", {}), **error}
+                elif error["availableFormats"]["image"]:
+                    key = hashlib.md5(canonical_video_url(url).encode()).hexdigest()
+                    video_cache[key] = {"timestamp": time.time(), "info": error.copy()}
                 download_progress[session_id].update(error, progress=0)
                 return
             technical_error = ""
@@ -2606,14 +2646,13 @@ def download():
         print(f"⚠️ Download cache miss for {url[:50]}...")
 
     if is_youtube_url(url) and format_type.lower() in {"png", "webp", "jpg", "jpeg"}:
-        # A public cover is not evidence of access to the media. Require a
-        # successful lookup for this canonical video in the current worker.
+        # Only a verified public cover can offer PNG after a sign-in challenge.
         info = (cache_entry or {}).get("info", {})
         formats = info.get("availableFormats", {})
-        if info.get("downloadUnavailable") or not all(formats.get(k) for k in ("video", "audio", "image")):
+        if not formats.get("image") or (info.get("downloadUnavailable") and format_type.lower() != "png"):
             return jsonify({
                 "status": "error", "code": "youtube_media_unavailable",
-                "message": "Check video and audio availability before requesting an image.",
+                "message": "The thumbnail is unavailable. Retry the link to check again.",
             }), 409
 
     try:
@@ -3206,11 +3245,17 @@ def video_info():
         error = youtube_authentication_error(url, reason)
         video_cache.pop(cache_key, None)
         original = youtube_backup(url, reason)
-        if not original:
-            return jsonify(error), 503
-        info = original.info()
-        video_cache[cache_key] = {"timestamp": time.time(), "info": info, "backup_reason": reason}
-        return jsonify(info)
+        if original:
+            info = original.info()
+            video_cache[cache_key] = {"timestamp": time.time(), "info": info, "backup_reason": reason}
+            return jsonify(info)
+        cover = public_youtube_cover(url, reason)
+        if cover:
+            # Keep the cover for /download, but /video-info always retries the streams.
+            info = {**cover, "status": "success", "downloadUnavailable": error["downloadUnavailable"]}
+            video_cache[cache_key] = {"timestamp": time.time(), "info": info}
+            return jsonify(info)
+        return jsonify(error), 503
     except TikTokPlayerUnavailable as e:
         print(f"TikTok player unavailable: {e}")
         return jsonify({

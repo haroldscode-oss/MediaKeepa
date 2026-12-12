@@ -73,7 +73,7 @@ MediaKeepa uses yt-dlp with [JavaScript challenge support](https://github.com/yt
 
 ### If YouTube asks for sign-in
 
-MediaKeepa.com checks for an [authorized backup copy](docs/YOUTUBE_BACKUP.md) if YouTube asks for verification or rate-limits the request. Without a matching copy, the page offers **Retry video and audio** and **Watch on YouTube**. No image download is offered. Restrictions affecting two distinct video IDs within five minutes trigger a wider warning. This signal never changes the Railway region or disables other downloads.
+MediaKeepa.com checks for an [authorized backup copy](docs/YOUTUBE_BACKUP.md) if YouTube asks for verification or rate-limits the request. Without a matching copy, the page offers **Retry video and audio** and **Watch on YouTube**. If YouTube publishes a matching thumbnail, **Download PNG** saves the best available cover. Retrying checks video and audio again. Restrictions affecting two distinct video IDs within five minutes trigger a wider warning. This signal never changes the Railway region or disables other downloads.
 
 YouTube can [challenge a server even for public videos](https://github.com/yt-dlp/yt-dlp/issues/15865). Try **Retry video and audio**. If a session is still required, configure it only on a private instance you control. Other users of that instance could use your session. [yt-dlp warns that using an account carries a risk of suspension](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies).
 

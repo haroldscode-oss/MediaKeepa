@@ -20,6 +20,15 @@ from server import app, build_yt_dlp_command, run_yt_dlp_with_clients, summarize
 WATCH_URL = "https://www.youtube.com/watch?v=FQiMmwxM71w"
 RADIO_URL = WATCH_URL + "&list=RDFQiMmwxM71w&start_radio=1"
 SIGN_IN_ERROR = "ERROR: [youtube] FQiMmwxM71w: Sign in to confirm you’re not a bot."
+PUBLIC_COVER = "https://i.ytimg.com/vi/FQiMmwxM71w/hqdefault.jpg"
+
+
+def oembed_result(thumbnail=PUBLIC_COVER):
+    response = Mock(status_code=200)
+    response.json.return_value = {
+        "type": "video", "title": "Example song", "author_name": "Example artist", "thumbnail_url": thumbnail,
+    }
+    return response
 
 
 def media_result():
@@ -217,9 +226,10 @@ class YouTubeCommandTests(unittest.TestCase):
         self.assertFalse(response.get_json()["retryable"])
         run.assert_called_once()
 
+    @patch("server.requests.get", return_value=Mock(status_code=401))
     @patch("server.subprocess.Popen")
     @patch("server.subprocess.run")
-    def test_blocked_job_preserves_recovery_and_forces_fresh_metadata(self, run, popen):
+    def test_blocked_job_preserves_recovery_and_forces_fresh_metadata(self, run, popen, get):
         url = "https://www.youtube.com/watch?v=gu1Ir1-SQKQ"
         run.return_value = Mock(returncode=0, stdout=json.dumps({
             "id": "gu1Ir1-SQKQ", "title": "Test song", "extractor": "youtube", "vcodec": "avc1", "acodec": "aac",
@@ -255,8 +265,10 @@ class YouTubeCommandTests(unittest.TestCase):
 
     @patch("server.requests.get")
     @patch("server.subprocess.run")
-    def test_blocked_lookup_never_offers_or_serves_a_thumbnail(self, run, get):
+    def test_blocked_lookup_without_public_cover_disables_images(self, run, get):
         run.return_value = Mock(returncode=1, stdout="", stderr=SIGN_IN_ERROR)
+        get.side_effect = [Mock(status_code=401), oembed_result(PUBLIC_COVER.replace("FQiMmwxM71w", "jNQXAC9IVRw")),
+                           oembed_result("https://example.com/vi/FQiMmwxM71w/hqdefault.jpg")]
         client = app.test_client()
         for url in (WATCH_URL, "https://youtu.be/FQiMmwxM71w?t=2", "https://www.youtube.com/shorts/FQiMmwxM71w"):
             with self.subTest(url=url):
@@ -270,8 +282,74 @@ class YouTubeCommandTests(unittest.TestCase):
                     blocked = client.post("/download", json={"url": url, "format": fmt})
                     self.assertEqual(blocked.status_code, 409)
                     self.assertNotIn("session_id", blocked.get_json())
-        get.assert_not_called()
+        self.assertEqual(get.call_count, 3)
+        for call in get.call_args_list:
+            self.assertEqual(call.args, ("https://www.youtube.com/oembed",))
+            self.assertEqual(call.kwargs["params"]["url"], WATCH_URL)
+            self.assertFalse(call.kwargs["allow_redirects"])
         self.assertFalse(server.download_progress)
+
+    @patch("server.subprocess.Popen")
+    @patch("server.requests.get")
+    @patch("server.subprocess.run")
+    def test_public_png_works_during_sign_in_and_retry_restores_streams(self, run, get, popen):
+        run.side_effect = [Mock(returncode=1, stdout="", stderr=SIGN_IN_ERROR), media_result()]
+        source = io.BytesIO()
+        Image.new("RGB", (64, 36), "blue").save(source, "JPEG")
+        get.side_effect = [oembed_result(), Mock(status_code=200, content=source.getvalue())]
+        client = app.test_client()
+        response = client.post("/video-info", json={"url": RADIO_URL})
+        self.assertEqual(response.status_code, 200)
+        preview = response.get_json()
+        self.assertEqual(preview["downloadUnavailable"]["watchUrl"], WATCH_URL)
+        self.assertEqual(preview["thumbnail"], PUBLIC_COVER)
+        self.assertEqual(preview["availableFormats"], dict(image=True, video=False, audio=False, captions=False))
+        for fmt in ("jpg", "jpeg", "webp"):
+            self.assertEqual(client.post("/download", json={"url": WATCH_URL, "format": fmt}).status_code, 409)
+
+        def run_now(worker, *args):
+            worker(*args)
+            return Mock()
+
+        with patch.object(server.download_executor, "submit", side_effect=run_now):
+            start = client.post("/download", json={"url": "https://youtu.be/FQiMmwxM71w", "format": "png"})
+        sid = start.get_json()["session_id"]
+        progress = client.get(f"/download-progress/{sid}").get_json()
+        self.assertEqual(progress["status"], "complete")
+        self.assertEqual(progress["filename"], f"{sid}_Example song.png")
+        with client.get("/get-file/" + progress["filename"]) as file:
+            with Image.open(io.BytesIO(file.data)) as png:
+                self.assertEqual((png.format, png.size), ("PNG", (64, 36)))
+                png.verify()
+        popen.assert_not_called()
+        run.assert_called_once()
+        self.assertIn("FQiMmwxM71w", server.youtube_access.recent)
+        retry = client.post("/video-info", json={"url": WATCH_URL}).get_json()
+        self.assertNotIn("downloadUnavailable", retry)
+        self.assertTrue(retry["availableFormats"]["video"])
+        self.assertTrue(retry["availableFormats"]["audio"])
+        self.assertEqual(run.call_count, 2)
+
+    @patch("server.subprocess.Popen")
+    @patch("server.requests.get")
+    @patch("server.subprocess.run")
+    def test_late_rate_limit_replaces_streams_with_verified_png(self, run, get, popen):
+        run.return_value = media_result()
+        get.return_value = oembed_result()
+        client = app.test_client()
+        client.post("/video-info", json={"url": RADIO_URL})
+        entry = next(iter(server.video_cache.values()))
+        server.download_progress["late"] = {}
+        popen.return_value = Mock(returncode=1, stdout=io.StringIO("ERROR: [youtube] HTTP Error 429"))
+        server.perform_download("late", WATCH_URL, "mp4", None, "unused", ["yt-dlp"], cache_entry=entry)
+        result = client.get("/download-progress/late").get_json()
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["code"], "youtube_rate_limited")
+        self.assertEqual(result["availableFormats"], dict(image=True, video=False, audio=False, captions=False))
+        self.assertEqual(result["thumbnail"], PUBLIC_COVER)
+        self.assertEqual(entry["info"]["availableFormats"], result["availableFormats"])
+        with patch.object(server.download_executor, "submit"):
+            self.assertEqual(client.post("/download", json={"url": RADIO_URL, "format": "png"}).get_json()["status"], "started")
 
     @patch("server.subprocess.run")
     def test_incomplete_track_list_disables_images(self, run):
@@ -313,6 +391,7 @@ class YouTubeCommandTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("private-profile", response.get_data(as_text=True))
         self.assertFalse(response.get_json()["availableFormats"]["image"])
+        get.assert_not_called()
         run.assert_called_once()
 
     @patch("server.subprocess.Popen")

@@ -37,6 +37,7 @@ class OriginalFallbackTests(unittest.TestCase):
         self.enterContext(patch.dict(server.video_cache, clear=True))
         self.enterContext(patch.dict(server.download_progress, clear=True))
         self.client = server.app.test_client()
+        self.cover = self.enterContext(patch.object(server, "public_youtube_cover", return_value=None))
         self.extract = self.enterContext(patch.object(server, "run_yt_dlp_with_clients"))
         self.extract.side_effect = server.YouTubeAuthenticationRequired(server.YOUTUBE_SIGN_IN_MESSAGE)
 
@@ -86,6 +87,7 @@ class OriginalFallbackTests(unittest.TestCase):
         response = self.client.post("/video-info", json={"url": URL + "&list=RD" + DEMO_ID})
         info = response.get_json()
         self.assertEqual(info["source"], "original")
+        self.cover.assert_not_called()
         self.assertEqual(info["title"], "MediaKeepa demo")
         self.assertNotIn(str(self.media), response.get_data(as_text=True))
         self.assertEqual(info["availableQualities"], ["144p"])

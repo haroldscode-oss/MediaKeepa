@@ -116,6 +116,13 @@ const TOAST_IDS = {
 } as const
 
 type YouTubeBlock = { message: string; watchUrl: string; multipleVideosAffected?: boolean }
+type YouTubeRecoveryData = {
+  downloadUnavailable: YouTubeBlock
+  availableFormats?: { image?: boolean }
+  thumbnail?: string
+  title?: string
+  uploader?: string
+}
 
 function YouTubeRecovery({ blocked, retry, busy }: {
   blocked: YouTubeBlock
@@ -275,6 +282,21 @@ function DownloaderPage() {
     inputRef.current?.focus()
   }
 
+  // Both the initial lookup and a later transfer can hit a sign-in challenge.
+  const showYouTubeRecovery = (data: YouTubeRecoveryData) => {
+    const cover = data.availableFormats?.image && data.thumbnail
+    setAvailableTabs({ video: false, audio: false, image: Boolean(cover), captions: false })
+    setSelectedFormat(cover ? "png" : null)
+    setBlockedWithoutPreview(cover ? null : data.downloadUnavailable)
+    setVideoInfo(cover ? {
+      title: data.title || "YouTube thumbnail",
+      thumbnail: cover,
+      channel: data.uploader || "",
+      duration: "",
+      downloadUnavailable: data.downloadUnavailable,
+    } : null)
+  }
+
   const fetchVideoInfo = async (videoUrl: string) => {
     lookupRef.current?.abort()
     const lookup = new AbortController()
@@ -313,9 +335,7 @@ function DownloaderPage() {
       const data = await response.json()
       if (lookup.signal.aborted) return
       if (data.downloadUnavailable) {
-        setVideoInfo(null)
-        setAvailableTabs({ video: false, audio: false, image: false, captions: false })
-        setBlockedWithoutPreview(data.downloadUnavailable)
+        showYouTubeRecovery(data)
         return
       }
 
@@ -725,10 +745,8 @@ function DownloaderPage() {
               clearInterval(elapsedTimerRef.current)
               elapsedTimerRef.current = null
             }
-            setVideoInfo(null)
-            setBlockedWithoutPreview(data.downloadUnavailable)
-            setAvailableTabs({ video: false, audio: false, captions: false, image: false })
             handleTabChange()
+            showYouTubeRecovery(data)
             setIsDownloading(false)
             downloadInFlightRef.current = false
             toast.dismiss(TOAST_IDS.downloadStart)
@@ -1133,6 +1151,11 @@ function DownloaderPage() {
                     </div>
                   </div>
                 </Card>
+
+                {videoInfo.downloadUnavailable && (
+                  <YouTubeRecovery blocked={videoInfo.downloadUnavailable} busy={isDownloading}
+                    retry={() => fetchVideoInfo(url)} />
+                )}
 
                 {!videoInfo.downloadUnavailable && Object.values(availableTabs).some(Boolean) && <Tabs
                   defaultValue={
