@@ -158,9 +158,6 @@ function DownloaderPage() {
   const [captionStatus, setCaptionStatus] = useState("")
   const [isInputFocused, setIsInputFocused] = useState(false)
   const [elapsedTime, setElapsedTime] = useState(0)
-  const [estimatedTotalMB, setEstimatedTotalMB] = useState(0)
-  const [previousProgress, setPreviousProgress] = useState(0)
-  const [previousTime, setPreviousTime] = useState(0)
   
   // Ref to store the progress polling interval (fixes race condition)
   const pollIntervalRef = useRef<number | null>(null)
@@ -407,14 +404,9 @@ function DownloaderPage() {
     setDownloadProgress(null)
     setActiveDownloadType(uiDownloadType)
     setElapsedTime(0)
-    setPreviousProgress(0)
-    setPreviousTime(0)
     toast.dismiss(TOAST_IDS.downloadError)
     toast.dismiss(TOAST_IDS.downloadComplete)
     toast.dismiss(TOAST_IDS.downloadStart)
-    
-    // Set a random but consistent total file size for this download
-    setEstimatedTotalMB(25 + Math.random() * 75)
     
     // Clear any existing elapsed timer and start new one
     if (elapsedTimerRef.current !== null) {
@@ -516,10 +508,10 @@ function DownloaderPage() {
         const progress = parseFloat(data.progress) || 0
         const status = data.status
         
-    // Extract file size info
-    let downloadedMB = 0
-    let totalMB = 0
-    let speedMBps = 0
+        // A completed file can differ in size from the streams used to build it.
+        let totalMB = (data.file_size_bytes || 0) / 1_000_000
+        let downloadedMB = totalMB
+        let speedMBps = 0
         
         if (data.file_size) {
           // Parse "12.5 MB / 25.0 MB" format
@@ -677,12 +669,12 @@ function DownloaderPage() {
   const isVideoFormat = selectedFormat && VIDEO_FORMATS.includes(selectedFormat)
   const isAudioFormat = selectedFormat && AUDIO_FORMATS.includes(selectedFormat)
   const isImageFormat = selectedFormat && IMAGE_FORMATS.includes(selectedFormat)
-  const canDownload = selectedFormat && 
-    ((isVideoFormat && selectedQuality) || 
-     (isAudioFormat && selectedBitrate) || 
-     isImageFormat)
+  const canDownload = selectedFormat &&
+    ((availableTabs.video && isVideoFormat && selectedQuality) ||
+     (availableTabs.audio && isAudioFormat && selectedBitrate) ||
+     (availableTabs.image && isImageFormat))
   const shouldShowRecentUrls = !url && !isLoading && !videoInfo && isInputFocused
-  const canStartDownload = Boolean(canDownload && !isDownloading && !videoInfo?.downloadUnavailable)
+  const canStartDownload = Boolean(canDownload && !isDownloading)
 
   const handleCaptionsClick = async () => {
     setCaptionsSelected(true)
@@ -863,11 +855,6 @@ function DownloaderPage() {
       duration: 2000,
     })
     setElapsedTime(0)
-    setPreviousProgress(0)
-    setPreviousTime(0)
-    
-    // Set a random but consistent total file size for this download (captions are smaller)
-    setEstimatedTotalMB(0.5 + Math.random() * 2)
     
     // Clear any existing elapsed timer and start new one
     if (elapsedTimerRef.current !== null) {
@@ -925,30 +912,12 @@ function DownloaderPage() {
   const progressPercentage = downloadProgress?.percentage ?? 0
   const progressDisplay = Number.isFinite(progressPercentage) ? Math.round(progressPercentage) : 0
   
-  // Use stored total MB (set once at download start)
-  const downloadedMB = (progressPercentage / 100) * estimatedTotalMB
-  const sizeDisplay = downloadProgress && estimatedTotalMB > 0
-    ? `${downloadedMB.toFixed(1)} MB / ${estimatedTotalMB.toFixed(1)} MB`
-    : 'Calculating...'
-  
-  // Calculate accurate speed based on progress change over time
+  const downloadedMB = downloadProgress?.downloadedMB ?? 0
+  const sizeDisplay = downloadProgress?.totalMB
+    ? (downloadedMB < 1 ? `${Math.round(downloadedMB * 1000)} KB` : `${downloadedMB.toFixed(2)} MB`)
+    : '—'
   const elapsedSeconds = elapsedTime / 1000
-  const progressDelta = progressPercentage - previousProgress
-  const timeDelta = (elapsedTime - previousTime) / 1000
-  
-  // Calculate instantaneous speed based on recent progress change
-  let speedMBps = 0
-  if (timeDelta > 0.5 && progressDelta > 0) {
-    // Speed = (change in MB) / (change in time)
-    const mbDelta = (progressDelta / 100) * estimatedTotalMB
-    speedMBps = mbDelta / timeDelta
-    // Update previous values for next calculation
-    setPreviousProgress(progressPercentage)
-    setPreviousTime(elapsedTime)
-  } else if (elapsedSeconds > 0 && downloadedMB > 0) {
-    // Fallback to average speed if no recent delta
-    speedMBps = downloadedMB / elapsedSeconds
-  }
+  const speedMBps = downloadProgress?.speedMBps || (elapsedSeconds > 0 ? downloadedMB / elapsedSeconds : 0)
   
   const speedDisplay = speedMBps > 0.01
     ? `${speedMBps.toFixed(2)} MB/s`
@@ -1060,15 +1029,33 @@ function DownloaderPage() {
                 </Card>
 
                 {videoInfo.downloadUnavailable && (
-                  <p role="status" className="text-sm text-muted-foreground">
-                    {videoInfo.downloadUnavailable.message}{" "}
-                    <a className="font-medium text-foreground underline" href={videoInfo.downloadUnavailable.watchUrl} target="_blank" rel="noopener noreferrer">
-                      Watch on YouTube
-                    </a>
-                  </p>
+                  <div className="space-y-2 text-sm text-muted-foreground">
+                    <p role="status">
+                      {videoInfo.downloadUnavailable.message} You can still download the thumbnail.
+                    </p>
+                    <div className="flex flex-wrap gap-x-4 gap-y-2 font-medium text-foreground">
+                      <button className="underline disabled:opacity-50" type="button" disabled={isDownloading} onClick={() => fetchVideoInfo(url)}>
+                        Retry video and audio
+                      </button>
+                      <a className="underline" href={videoInfo.downloadUnavailable.watchUrl} target="_blank" rel="noopener noreferrer">
+                        Watch on YouTube
+                      </a>
+                    </div>
+                    <details>
+                      <summary className="cursor-pointer">How to enable video and audio</summary>
+                      <p className="mt-2">
+                        On a private MediaKeepa server, follow{" "}
+                        <a className="underline" href="https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies" target="_blank" rel="noopener noreferrer">
+                          yt-dlp’s cookie export instructions
+                        </a>
+                        . Save the file as <code>youtube_cookies.txt</code> beside <code>server.py</code>, then retry.
+                        Keep it private. Anyone with access to the server can use this session.
+                      </p>
+                    </details>
+                  </div>
                 )}
 
-                {!videoInfo.downloadUnavailable && <Tabs
+                {Object.values(availableTabs).some(Boolean) && <Tabs
                   defaultValue={
                     availableTabs.video ? "video" : 
                     availableTabs.audio ? "audio" : 

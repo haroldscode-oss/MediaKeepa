@@ -122,7 +122,7 @@ CACHE_DURATION = 3600  # 1 hour in seconds
 # In-memory storage for download progress tracking
 download_progress = {}
 
-# Dedicated executor so that heavy TikTok thumbnail work does not block the Flask request
+# Dedicated executor so that thumbnail work does not block the Flask request
 # thread; having a small worker pool protects the server from being overwhelmed.
 download_executor = ThreadPoolExecutor(max_workers=3)
 atexit.register(lambda: download_executor.shutdown(wait=False))
@@ -141,7 +141,9 @@ YOUTUBE_PLAYER_CLIENTS = [
     "web_embedded",
     "web_safari",
 ]
-YOUTUBE_SIGN_IN_MESSAGE = "YouTube requires sign-in for requests from this server. Downloads for this link are unavailable in MediaKeepa."
+YOUTUBE_SIGN_IN_MESSAGE = "YouTube requires sign-in for video and audio on this connection."
+YOUTUBE_COOKIE_ERROR_MESSAGE = "MediaKeepa could not read the configured YouTube session. Check the browser profile or refresh the cookies file."
+YOUTUBE_COOKIES_FROM_BROWSER = os.environ.get("YT_COOKIES_FROM_BROWSER", "").strip()
 FACEBOOK_SIGN_IN_MESSAGE = "Facebook requires sign-in to view this video. To download with MediaKeepa, use a Facebook link that plays while signed out."
 YOUTUBE_JS_RUNTIME = os.environ.get("YT_DLP_JS_RUNTIME", "node").strip()
 YOUTUBE_REMOTE_COMPONENT = os.environ.get(
@@ -178,39 +180,47 @@ def resolve_quality_height(value):
     return None
 
 
+def find_ffmpeg():
+    bundled = ROOT_DIR / ("ffmpeg.exe" if platform.system() == "Windows" else "ffmpeg")
+    return shutil.which("ffmpeg") or (str(bundled) if bundled.is_file() else None)
+
+
+def youtube_mp4_options(height):
+    height_filter = f"[height<={height}]" if height else ""
+    combined = f"best{height_filter}[ext=mp4]/best[ext=mp4]"
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        # Never offer an unmerged video-only stream as the finished MP4.
+        return ["-f", combined]
+    selector = (
+        f"bestvideo*{height_filter}[ext=mp4]+bestaudio[ext=m4a]/"
+        f"bestvideo*{height_filter}+bestaudio/{combined}"
+    )
+    return [
+        "-f", selector, "--ffmpeg-location", ffmpeg,
+        "--merge-output-format", "mp4", "--remux-video", "mp4",
+    ]
+
+
 def resolve_youtube_cookies():
-    """Resolve a usable cookies file for yt-dlp YouTube requests."""
-    path_override = os.environ.get("YT_COOKIES_FILE")
-    if path_override:
-        candidate = Path(path_override)
-        if not candidate.is_absolute():
-            candidate = (ROOT_DIR / candidate).resolve()
-        if candidate.exists():
-            print(f"🍪 Using YouTube cookies from {candidate}")
+    """Check each time so a newly supplied file works on the next retry."""
+    override = os.environ.get("YT_COOKIES_FILE")
+    if override:
+        candidate = ROOT_DIR / override
+        if candidate.is_file():
             return str(candidate)
-        print(f"⚠️  YT_COOKIES_FILE set but file not found: {candidate}")
-
-    cookies_b64 = os.environ.get("YT_COOKIES_B64")
-    if cookies_b64:
-        target_path = ROOT_DIR / "youtube_cookies.txt"
-        try:
-            decoded_bytes = base64.b64decode(cookies_b64)
-            target_path.write_bytes(decoded_bytes)
-            print(f"🍪 Loaded YouTube cookies from YT_COOKIES_B64 into {target_path}")
-            return str(target_path)
-        except Exception as exc:
-            print(f"⚠️  Failed to decode YT_COOKIES_B64: {exc}")
-
     default_path = ROOT_DIR / "youtube_cookies.txt"
-    if default_path.exists():
-        print(f"🍪 Using local YouTube cookies file at {default_path}")
-        return str(default_path)
-
-    return None
+    return str(default_path) if default_path.is_file() else None
 
 
-YOUTUBE_COOKIES_PATH = resolve_youtube_cookies()
-missing_youtube_cookies_logged = False
+# Materialize the deployment secret only once. yt-dlp may update it during use.
+if os.environ.get("YT_COOKIES_B64") and not (
+    os.environ.get("YT_COOKIES_FILE") and (ROOT_DIR / os.environ["YT_COOKIES_FILE"]).is_file()
+):
+    try:
+        (ROOT_DIR / "youtube_cookies.txt").write_bytes(base64.b64decode(os.environ["YT_COOKIES_B64"]))
+    except (ValueError, OSError):
+        print("Could not load the configured YouTube cookies.")
 
 
 def is_youtube_url(url):
@@ -226,12 +236,31 @@ def is_youtube_url(url):
     return False
 
 
-def inject_youtube_cookies(command, url=None):
-    """Inject the YouTube runtime solver and optional cookies."""
-    global missing_youtube_cookies_logged
+def youtube_video_id(url):
+    """Recognize a single video even when the pasted link also starts a mix."""
+    if not is_youtube_url(url):
+        return None
+    parsed = urlparse(url)
+    path = parsed.path.strip("/").split("/")
+    if parsed.hostname in {"youtu.be", "www.youtu.be"} and len(path) == 1:
+        video_id = path[0]
+    elif path == ["watch"]:
+        video_id = parse_qs(parsed.query).get("v", [""])[0]
+    elif len(path) == 2 and path[0] in {"shorts", "embed", "live"}:
+        video_id = path[1]
+    else:
+        return None
+    return video_id if re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id) else None
 
-    if not isinstance(command, list):
-        command = list(command)
+
+def canonical_video_url(url):
+    video_id = youtube_video_id(url)
+    return f"https://www.youtube.com/watch?v={video_id}" if video_id else url
+
+
+def inject_youtube_cookies(command, url=None):
+    """Apply common yt-dlp defaults and YouTube-only session settings."""
+    command = list(command)
 
     # Do not let a machine-wide yt-dlp.conf silently change MediaKeepa's
     # behavior between launches. Force UTF-8 so metadata and progress output
@@ -241,45 +270,25 @@ def inject_youtube_cookies(command, url=None):
         if option not in command:
             command[1:1] = list(option_args)
 
-    if url and is_youtube_url(url):
-        runtime_args = []
-        if YOUTUBE_JS_RUNTIME and "--js-runtimes" not in command:
-            runtime_args += ["--js-runtimes", YOUTUBE_JS_RUNTIME]
-        if YOUTUBE_REMOTE_COMPONENT and "--remote-components" not in command:
-            runtime_args += ["--remote-components", YOUTUBE_REMOTE_COMPONENT]
-
-        if runtime_args:
-            try:
-                url_index = command.index(url)
-            except ValueError:
-                command.extend(runtime_args)
-            else:
-                command[url_index:url_index] = runtime_args
-
-    if not YOUTUBE_COOKIES_PATH:
-        if url and is_youtube_url(url) and not missing_youtube_cookies_logged:
-            print("⚠️  YouTube cookies not configured. Authenticated downloads may fail.")
-            missing_youtube_cookies_logged = True
+    if not is_youtube_url(url) or url not in command:
         return command
 
-    if url and not is_youtube_url(url):
-        return command
+    idx = command.index(url)
+    command[idx] = canonical_video_url(url)
+    options = []
+    if YOUTUBE_JS_RUNTIME and "--js-runtimes" not in command:
+        options += ["--js-runtimes", YOUTUBE_JS_RUNTIME]
+    if YOUTUBE_REMOTE_COMPONENT and "--remote-components" not in command:
+        options += ["--remote-components", YOUTUBE_REMOTE_COMPONENT]
 
-    if "--cookies" in command:
-        return command
-
-    cookies_args = ["--cookies", YOUTUBE_COOKIES_PATH]
-
-    if url:
-        try:
-            idx = command.index(url)
-        except ValueError:
-            idx = None
-        if idx is not None:
-            command[idx:idx] = cookies_args
-            return command
-
-    command.extend(cookies_args)
+    if "--cookies" not in command and "--cookies-from-browser" not in command:
+        cookie_file = resolve_youtube_cookies()
+        if cookie_file:
+            options += ["--cookies", cookie_file]
+        elif YOUTUBE_COOKIES_FROM_BROWSER and youtube_video_id(url):
+            # Only the server operator can opt in, and only for a canonical watch URL.
+            options += ["--cookies-from-browser", YOUTUBE_COOKIES_FROM_BROWSER]
+    command[idx:idx] = options
     return command
 
 
@@ -336,24 +345,19 @@ def is_youtube_sign_in_error(output):
     return "sign in to confirm" in detail and "bot" in detail
 
 
-def fetch_public_youtube_preview(url):
-    if not is_youtube_url(url):
+def youtube_auth_error(output):
+    if is_youtube_sign_in_error(output):
+        return YOUTUBE_SIGN_IN_MESSAGE
+    if re.search(r"^ERROR:.*(?:cookie database|cookies database|cookies file|decrypt with DPAPI|Netscape format)", output, re.I | re.M):
+        return YOUTUBE_COOKIE_ERROR_MESSAGE
+    return None
+
+
+def fetch_public_youtube_preview(url, message=YOUTUBE_SIGN_IN_MESSAGE):
+    if not youtube_video_id(url):
         return None
 
-    parsed = urlparse(url)
-    path = parsed.path.strip("/").split("/")
-    if parsed.hostname == "youtu.be" and len(path) == 1:
-        video_id = path[0]
-    elif path == ["watch"]:
-        video_id = parse_qs(parsed.query).get("v", [""])[0]
-    elif len(path) == 2 and path[0] in {"shorts", "embed", "live"}:
-        video_id = path[1]
-    else:
-        return None
-    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-        return None
-
-    watch_url = f"https://www.youtube.com/watch?v={video_id}"
+    watch_url = canonical_video_url(url)
     try:
         response = requests.get(
             "https://www.youtube.com/oembed",
@@ -384,17 +388,48 @@ def fetch_public_youtube_preview(url):
         "thumbnail": thumbnail,
         "hasThumbnail": True,
         "mediaType": "video",
-        "availableFormats": {"video": False, "audio": False, "image": False},
+        "availableFormats": {"video": False, "audio": False, "image": True},
         "extractor": "youtube",
-        "downloadUnavailable": {"message": YOUTUBE_SIGN_IN_MESSAGE, "watchUrl": watch_url},
+        "downloadUnavailable": {"message": message, "watchUrl": watch_url},
     }
 
 
-def youtube_authentication_response():
+def download_youtube_thumbnail(video_id, extension, output_template):
+    """Download the best public cover without extracting a restricted media stream."""
+    from PIL import Image
+
+    output_path = Path(f"{output_template}.{extension}")
+    for size in ("maxresdefault", "sddefault", "hqdefault", "mqdefault"):
+        try:
+            response = requests.get(
+                f"https://i.ytimg.com/vi/{video_id}/{size}.jpg",
+                timeout=(3, 5), allow_redirects=False,
+            )
+            # Missing variants can return a valid placeholder JPEG with HTTP 404.
+            if response.status_code != 200:
+                continue
+            with Image.open(io.BytesIO(response.content), formats=["JPEG"]) as image:
+                image.load()
+                cover = image.convert("RGB")
+        except (requests.RequestException, OSError, Image.DecompressionBombError):
+            continue
+
+        if extension in ("jpg", "jpeg"):
+            output_path.write_bytes(response.content)
+        elif extension == "webp":
+            cover.save(output_path, format="WEBP", lossless=True)
+        else:
+            cover.save(output_path, format="PNG")
+        return str(output_path)
+
+    raise RuntimeError("YouTube did not return a public thumbnail for this video.")
+
+
+def youtube_authentication_response(message=YOUTUBE_SIGN_IN_MESSAGE):
     return jsonify({
         "status": "error",
         "code": "youtube_sign_in_required",
-        "message": YOUTUBE_SIGN_IN_MESSAGE,
+        "message": message,
         "retryable": False,
     }), 503
 
@@ -429,8 +464,8 @@ def run_yt_dlp_with_clients(base_args, url, preferred_clients=None, log_prefix="
 
         if is_facebook_sign_in_error(stderr_text):
             raise FacebookAuthenticationRequired(FACEBOOK_SIGN_IN_MESSAGE)
-        if youtube and is_youtube_sign_in_error(stderr_text):
-            raise YouTubeAuthenticationRequired(YOUTUBE_SIGN_IN_MESSAGE)
+        if youtube and (auth_error := youtube_auth_error(stderr_text)):
+            raise YouTubeAuthenticationRequired(auth_error)
 
     client_summary = ", ".join((client or "default") for client in clients)
     detail = summarize_yt_dlp_failure(
@@ -791,8 +826,7 @@ def download_tiktok_player_media(session_id, url, format_type, quality, cache_en
     if format_type.lower() == "mp4":
         return source_path
 
-    bundled_ffmpeg = ROOT_DIR / ("ffmpeg.exe" if platform.system() == "Windows" else "ffmpeg")
-    ffmpeg = shutil.which("ffmpeg") or (str(bundled_ffmpeg) if bundled_ffmpeg.exists() else None)
+    ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise RuntimeError("FFmpeg is required to convert this TikTok download")
     output_path = os.path.join(temp_downloads_path, f"{session_id}_raw.{format_type.lower()}")
@@ -1828,7 +1862,8 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
         image_formats = ["png", "webp", "jpg", "jpeg"]
         is_image_format = format_type.lower() in image_formats
         
-        if is_image_format and "tiktok.com" in url:
+        youtube_thumbnail_id = youtube_video_id(url) if is_image_format else None
+        if is_image_format and is_tiktok_url(url):
             try:
                 print(f"🎯 Downloading TikTok custom thumbnail...")
                 
@@ -1921,6 +1956,7 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
                         'status': 'complete',
                         'message': 'Download complete!',
                         'filename': temp_filename,
+                        'file_size_bytes': content_length,
                         'metadata_source': 'cache' if used_cached_metadata else 'fresh'
                     })
                     
@@ -1938,6 +1974,13 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
         successful_client = None
         player_download_path = None
 
+        if youtube_thumbnail_id:
+            player_download_path = download_youtube_thumbnail(
+                youtube_thumbnail_id, format_type.lower(), output_template,
+            )
+            success = True
+            clients = []
+
         import select
         import sys
 
@@ -1950,13 +1993,15 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
                 download_progress[session_id]['message'] = f"Retrying with YouTube client {client_label}..."
                 download_progress[session_id]['progress'] = 0
 
-            print(f"Running command ({client_label}): {' '.join(command)}")
+            print(f"Running yt-dlp download ({client_label})")
 
             process = subprocess.Popen(
                 command,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1
             )
 
@@ -2034,9 +2079,9 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
                     status="error", message=FACEBOOK_SIGN_IN_MESSAGE, progress=0,
                 )
                 return
-            if is_youtube_url(url) and is_youtube_sign_in_error(process_output):
+            if is_youtube_url(url) and (auth_error := youtube_auth_error(process_output)):
                 download_progress[session_id].update(
-                    status="error", message=YOUTUBE_SIGN_IN_MESSAGE, progress=0,
+                    status="error", message=auth_error, progress=0,
                 )
                 return
             technical_error = ""
@@ -2145,10 +2190,14 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
             file_extension = "mp4"  # Default fallback
         
         # Find the downloaded file (it will have the session_id prefix)
-        downloaded_files = (
-            [player_download_path] if player_download_path
-            else glob.glob(os.path.join(temp_downloads_path, f"{session_id}_*"))
-        )
+        if player_download_path:
+            downloaded_files = [player_download_path]
+        elif is_youtube_url(url) and file_extension == "mp4":
+            # Earlier attempts can leave .part files or separate audio/video tracks.
+            final_mp4 = os.path.join(temp_downloads_path, f"{session_id}_raw.mp4")
+            downloaded_files = [final_mp4] if os.path.isfile(final_mp4) else []
+        else:
+            downloaded_files = glob.glob(os.path.join(temp_downloads_path, f"{session_id}_*"))
         print(f"Looking for files: {temp_downloads_path}\\{session_id}_*")
         print(f"Found files: {downloaded_files}")
         
@@ -2185,7 +2234,11 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
             print(f"🔧 Fixed extension: {original_filename}")
         
         # Fetch the real title from metadata to preserve spaces
-        title = resolve_media_title(url, cache_entry)
+        if youtube_thumbnail_id:
+            # A title lookup through yt-dlp would repeat the sign-in challenge.
+            title = (cache_entry or {}).get("info", {}).get("title") or youtube_thumbnail_id
+        else:
+            title = resolve_media_title(url, cache_entry)
         if title:
             print(f"📝 Using metadata title: {title}")
         else:
@@ -2205,11 +2258,11 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
             os.rename(original_file, sanitized_file_path)
             print(f"📦 Final filename: {sanitized_filename}")
         
-        # Mark download as complete
-        download_progress[session_id]['status'] = 'complete'
-        download_progress[session_id]['progress'] = 100
-        download_progress[session_id]['message'] = 'Download complete!'
-        download_progress[session_id]['filename'] = sanitized_filename
+        # Publish the filename and size together so a poll cannot see a partial result.
+        download_progress[session_id].update(
+            status="complete", progress=100, message="Download complete!",
+            filename=sanitized_filename, file_size_bytes=os.path.getsize(sanitized_file_path),
+        )
         
         # Clean up progress data after 5 minutes (user should have downloaded by then)
         def cleanup_progress():
@@ -2520,6 +2573,7 @@ def download():
             "message": "Invalid URL: Must be a valid HTTP or HTTPS link."
         }), 400
 
+    url = canonical_video_url(url)
     cache_key = hashlib.md5(url.encode()).hexdigest()
     cache_entry = video_cache.get(cache_key)
     if cache_entry and time.time() - cache_entry.get("timestamp", 0) >= CACHE_DURATION:
@@ -2546,15 +2600,15 @@ def download():
         is_image_format = format_type.lower() in image_formats
         
         # Store whether this is a TikTok thumbnail download for background thread
-        is_tiktok_thumbnail = is_image_format and "tiktok.com" in url
-        is_youtube_url = "youtube.com" in url or "youtu.be" in url
+        is_tiktok_thumbnail = is_image_format and is_tiktok_url(url)
+        youtube = is_youtube_url(url)
 
         if is_image_format:
             # For image formats, download thumbnail only
             file_extension = format_type.lower()
             output_template = os.path.join(temp_downloads_path, f"{session_id}_raw")
             
-            # For non-TikTok or fallback, use yt-dlp's --write-thumbnail
+            # Single YouTube videos use the public thumbnail in perform_download.
             # Download thumbnail and convert to requested format
             # Note: yt-dlp will add the extension automatically
             command = [
@@ -2597,6 +2651,8 @@ def download():
             print(f"Download mode: Audio ({format_type.upper()}) - Quality: {quality if quality else 192}kbps")
         
         # Video formats handling
+        elif youtube and format_type == "mp4":
+            command += youtube_mp4_options(quality_height)
         elif format_type in ["mp4", "webm", "mkv"] and not is_image_format:
             if quality:
                 # Get best video at requested quality + best audio
@@ -2611,19 +2667,9 @@ def download():
                     command += ["-f", format_string, "--merge-output-format", "mkv"]
                     print(f"Download mode: Video (MKV) - Quality: {quality}p with audio")
                 else:  # mp4
-                    if is_youtube_url:
-                        height_filter = f"[height<={quality_height}]" if quality_height else ""
-                        format_string = (
-                            f"bestvideo*{height_filter}[ext=mp4]+bestaudio[ext=m4a]/"
-                            f"bestvideo*{height_filter}+bestaudio/best{height_filter}/best"
-                        )
-                        command += ["-f", format_string, "--merge-output-format", "mp4"]
-                        print(f"Download mode: YouTube Video (MP4) - Quality: {quality if quality else 'auto'} with audio")
-                    else:
-                        # For MP4, prefer MP4 container formats to avoid audio issues
-                        format_string = f"bestvideo[height<={quality_filter}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={quality_filter}]+bestaudio/best[height<={quality_filter}]/best"
-                        command += ["-f", format_string, "--merge-output-format", "mp4", "--recode-video", "mp4"]
-                        print(f"Download mode: Video (MP4) - Quality: {quality}p with audio")
+                    format_string = f"bestvideo[height<={quality_filter}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={quality_filter}]+bestaudio/best[height<={quality_filter}]/best"
+                    command += ["-f", format_string, "--merge-output-format", "mp4", "--recode-video", "mp4"]
+                    print(f"Download mode: Video (MP4) - Quality: {quality}p with audio")
             else:
                 # If no quality specified, get best
                 if format_type == "webm":
@@ -2633,13 +2679,8 @@ def download():
                     command += ["-f", "bestvideo+bestaudio/best", "--merge-output-format", "mkv"]
                     print("Download mode: Video (MKV) - Best quality with audio")
                 else:  # mp4
-                    if is_youtube_url:
-                        format_string = "bestvideo*[ext=mp4]+bestaudio[ext=m4a]/best/best"
-                        command += ["-f", format_string, "--merge-output-format", "mp4"]
-                        print("Download mode: YouTube Video (MP4) - Adaptive best quality")
-                    else:
-                        command += ["-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best", "--merge-output-format", "mp4", "--recode-video", "mp4"]
-                        print("Download mode: Video (MP4) - Best quality with audio")
+                    command += ["-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best", "--merge-output-format", "mp4", "--recode-video", "mp4"]
+                    print("Download mode: Video (MP4) - Best quality with audio")
 
         base_command = command.copy()
         try:
@@ -2647,12 +2688,10 @@ def download():
         except ValueError:
             pass
 
-        preferred_clients = YOUTUBE_PLAYER_CLIENTS if is_youtube_url else None
+        preferred_clients = YOUTUBE_PLAYER_CLIENTS if youtube else None
 
         # Start download in background thread
-        # Offload TikTok thumbnail downloads to the background queue; thumbnails from other
-        # platforms still rely on yt-dlp's internal conversion pipeline.
-        if is_tiktok_thumbnail:
+        if is_tiktok_thumbnail or (is_image_format and youtube):
             job = download_executor.submit(
                 perform_download,
                 session_id,
@@ -2664,7 +2703,7 @@ def download():
                 preferred_clients,
                 cache_entry
             )
-            job.add_done_callback(lambda fut: fut.exception() and print(f"⚠️  Background TikTok job error: {fut.exception()}"))
+            job.add_done_callback(lambda fut: fut.exception() and print(f"⚠️  Thumbnail job error: {fut.exception()}"))
         else:
             download_thread = threading.Thread(
                 target=perform_download,
@@ -2733,6 +2772,7 @@ def video_info():
         }), 400
     
     # Create cache key from URL
+    url = canonical_video_url(url)
     cache_key = hashlib.md5(url.encode()).hexdigest()
     
     # Check cache first
@@ -2760,7 +2800,7 @@ def video_info():
                 print(f"✓ Using cached data for: {url[:50]}...")
             
             # Only return cached data if thumbnail is valid
-            if thumbnail_valid:
+            if thumbnail_valid and not cached_info.get("downloadUnavailable"):
                 return jsonify(cached_info)
         else:
             # Cache expired, remove it
@@ -2815,7 +2855,7 @@ def video_info():
             selected_thumbnail_id = thumb_id
         
         # For YouTube, construct high-quality thumbnail URL directly
-        if "youtube.com" in url or "youtu.be" in url:
+        if is_youtube_url(url):
             video_id = video_data.get("id")
             if video_id:
                 # Use maxresdefault for best quality, fallback to sddefault
@@ -3003,7 +3043,7 @@ def video_info():
             available_formats = {
                 "video": True,
                 "audio": True,
-                "image": bool(video_data.get("thumbnail"))
+                "image": bool(local_thumbnail)
             }
         # If it's an audio platform or has no video, it's audio-only
         elif is_audio_platform or (has_audio and not has_video):
@@ -3117,11 +3157,13 @@ def video_info():
             "status": "error",
             "message": "Request timed out"
         }), 500
-    except YouTubeAuthenticationRequired:
-        preview = fetch_public_youtube_preview(url)
+    except YouTubeAuthenticationRequired as exc:
+        preview = fetch_public_youtube_preview(url, str(exc))
         if preview is not None:
+            # Retain the title for image downloads, but always recheck media access on retry.
+            video_cache[cache_key] = {"timestamp": time.time(), "info": preview}
             return jsonify(preview)
-        return youtube_authentication_response()
+        return youtube_authentication_response(str(exc))
     except TikTokPlayerUnavailable as e:
         print(f"TikTok player unavailable: {e}")
         return jsonify({
@@ -3192,8 +3234,8 @@ def get_video_url():
 
     except FacebookAuthenticationRequired:
         return facebook_authentication_response()
-    except YouTubeAuthenticationRequired:
-        return youtube_authentication_response()
+    except YouTubeAuthenticationRequired as exc:
+        return youtube_authentication_response(str(exc))
     except subprocess.TimeoutExpired:
         return jsonify({
             "status": "error",
@@ -3587,7 +3629,7 @@ def perform_caption_check(session_id, url):
         # Run yt-dlp --list-subs to get available captions
         command = [YTDLP_CMD, "--list-subs", url, "--no-playlist"]
         command = inject_youtube_cookies(command, url)
-        print(f"Running command: {' '.join(command)}")
+        print("Running yt-dlp caption check")
         
         download_progress[session_id]["progress"] = "50"
         download_progress[session_id]["message"] = "Parsing caption data..."
@@ -3827,7 +3869,7 @@ def download_caption():
         ]
         command = inject_youtube_cookies(command, url)
         
-        print(f"Running command: {' '.join(command)}")
+        print("Running yt-dlp caption download")
         
         # Run download in background thread
         def download_caption_thread():
@@ -3894,7 +3936,7 @@ def download_caption():
                         return
                 
                 # Get cache for metadata title
-                cache_key = hashlib.md5(url.encode()).hexdigest()
+                cache_key = hashlib.md5(canonical_video_url(url).encode()).hexdigest()
                 cache_entry = video_cache.get(cache_key)
                 
                 # Fetch real title from metadata
@@ -3923,6 +3965,7 @@ def download_caption():
                     'progress': 100,
                     'status': 'complete',
                     'message': 'Caption download complete!',
+                    'file_size_bytes': os.path.getsize(sanitized_path),
                     'filename': sanitized_filename
                 }
                 

@@ -4,7 +4,7 @@
 
 - Windows PowerShell
 - Python environment at `.venv` with `requirements.txt` installed
-- Node.js only when rebuilding the frontend
+- Node.js 22 or newer for the frontend build and yt-dlp's YouTube checks. For downloads, `node.exe` can sit beside `yt-dlp.exe`. See [YouTube downloads](README.md#youtube-downloads) for session setup.
 - Bundled Modal CLI (the Compute setup wizard supplies account credentials privately)
 - Initialized `modal-rotation` submodule
 - `ffmpeg` and `ffprobe` available on `PATH` or as local executables

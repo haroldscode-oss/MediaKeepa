@@ -12,9 +12,10 @@ venv/
 temp_downloads/
 audio_separator_models/
 
-# FFmpeg executables
+# Local yt-dlp dependencies
 ffmpeg.exe
 ffprobe.exe
+node.exe
 
 # Auth cookies
 youtube_cookies.txt

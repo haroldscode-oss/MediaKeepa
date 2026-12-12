@@ -1,18 +1,80 @@
 import atexit
+import io
 import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
+
+from PIL import Image
 
 _test_downloads = tempfile.TemporaryDirectory(prefix="mediakeepa-youtube-test-")
 atexit.register(_test_downloads.cleanup)
 os.environ.setdefault("MEDIAKEEPA_TEMP_DOWNLOADS_DIR", _test_downloads.name)
 
+import server
 from server import app, build_yt_dlp_command, run_yt_dlp_with_clients, summarize_yt_dlp_failure
 
 
+WATCH_URL = "https://www.youtube.com/watch?v=FQiMmwxM71w"
+RADIO_URL = WATCH_URL + "&list=RDFQiMmwxM71w&start_radio=1"
+SIGN_IN_ERROR = "ERROR: [youtube] FQiMmwxM71w: Sign in to confirm you’re not a bot."
+
+
+def public_preview():
+    response = Mock(status_code=200)
+    response.json.return_value = {
+        "type": "video", "title": "Example song", "author_name": "Artist",
+        "thumbnail_url": "https://i.ytimg.com/vi/FQiMmwxM71w/hqdefault.jpg",
+    }
+    return response
+
+
 class YouTubeCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(server.video_cache, clear=True))
+        self.enterContext(patch.dict(server.download_progress, clear=True))
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(server, "ROOT_DIR", Path(folder)))
+        self.enterContext(patch.object(server, "temp_downloads_path", folder))
+        self.enterContext(patch.object(server, "YOUTUBE_COOKIES_FROM_BROWSER", ""))
+        self.enterContext(patch.dict(os.environ, YT_COOKIES_FILE=""))
+
+    def test_radio_link_uses_single_video_and_no_browser_session_by_default(self):
+        command = build_yt_dlp_command(["yt-dlp", "--dump-json"], RADIO_URL)
+        self.assertEqual(command[-1], WATCH_URL)
+        self.assertNotIn("--cookies", command)
+        self.assertNotIn("--cookies-from-browser", command)
+
+    @patch("server.YOUTUBE_COOKIES_FROM_BROWSER", "firefox:example")
+    def test_browser_session_only_for_recognized_youtube_videos(self):
+        for args in (["--dump-json"], ["-f", "best"], ["--list-subs"]):
+            command = build_yt_dlp_command(["yt-dlp", *args], RADIO_URL)
+            self.assertEqual(command[-3:], ["--cookies-from-browser", "firefox:example", WATCH_URL])
+        for url in ("https://youtube.com.example.org/watch?v=FQiMmwxM71w",
+                    "https://youtube.com/redirect?q=https://example.org",
+                    "https://youtu.be/not-valid", "https://example.org/?url=" + WATCH_URL):
+            self.assertNotIn("--cookies-from-browser", build_yt_dlp_command(["yt-dlp"], url))
+
+    @patch("server.YOUTUBE_COOKIES_FROM_BROWSER", "firefox")
+    def test_cookie_file_takes_priority_without_exporting_browser_cookies(self):
+        cookie_path = server.ROOT_DIR / "youtube_cookies.txt"
+        cookie_path.touch()
+        command = build_yt_dlp_command(["yt-dlp"], RADIO_URL)
+        self.assertEqual(command[-3:], ["--cookies", str(cookie_path), WATCH_URL])
+        self.assertNotIn("--cookies-from-browser", command)
+        self.assertNotIn("--cookies", build_yt_dlp_command(["yt-dlp"], "https://example.org"))
+
+    def test_mp4_selector_requires_audio_even_without_ffmpeg(self):
+        with patch("server.find_ffmpeg", return_value=None):
+            options = server.youtube_mp4_options(720)
+            self.assertEqual(options, ["-f", "best[height<=720][ext=mp4]/best[ext=mp4]"])
+        with patch("server.find_ffmpeg", return_value="ffmpeg"):
+            options = server.youtube_mp4_options(1080)
+            self.assertIn("bestvideo*[height<=1080][ext=mp4]+bestaudio[ext=m4a]", options[1])
+            self.assertIn("--merge-output-format", options)
+
     def test_youtube_commands_enable_javascript_solver(self):
         url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
@@ -94,10 +156,83 @@ class YouTubeCommandTests(unittest.TestCase):
                 self.assertEqual(data["title"], "Big Buck Bunny")
                 self.assertEqual(data["thumbnail"], thumbnail)
                 self.assertEqual(data["uploader"], "Blender")
-                self.assertFalse(any(data["availableFormats"].values()))
+                self.assertEqual(data["availableFormats"], {"video": False, "audio": False, "image": True})
                 self.assertEqual(data["downloadUnavailable"]["watchUrl"], watch_url)
                 self.assertEqual(get.call_args.args[0], "https://www.youtube.com/oembed")
                 self.assertEqual(get.call_args.kwargs["params"]["url"], watch_url)
+
+    @patch("server.requests.get")
+    @patch("server.subprocess.run")
+    def test_retry_rechecks_access_and_uses_cookie_file_added_after_sign_in(self, run, get):
+        get.return_value = public_preview()
+        run.side_effect = [
+            Mock(returncode=1, stdout="", stderr=SIGN_IN_ERROR),
+            Mock(returncode=0, stdout=json.dumps({
+                "id": "FQiMmwxM71w", "extractor": "youtube", "title": "Example song",
+            })),
+        ]
+        client = app.test_client()
+        first = client.post("/video-info", json={"url": RADIO_URL}).get_json()
+        self.assertIn("downloadUnavailable", first)
+        self.assertNotIn("--cookies", run.call_args.args[0])
+        cookie_path = server.ROOT_DIR / "youtube_cookies.txt"
+        cookie_path.touch()
+        second = client.post("/video-info", json={"url": RADIO_URL}).get_json()
+        self.assertTrue(second["availableFormats"]["video"])
+        self.assertNotIn("downloadUnavailable", second)
+        self.assertEqual(run.call_args.args[0][-3:], ["--cookies", str(cookie_path), WATCH_URL])
+        client.post("/video-info", json={"url": WATCH_URL})
+        self.assertEqual(run.call_count, 2)
+
+    @patch("server.requests.get")
+    @patch("server.subprocess.run")
+    def test_unreadable_browser_cookies_keep_public_preview_and_hide_profile_details(self, run, get):
+        run.return_value = Mock(returncode=1, stdout="", stderr="ERROR: could not find firefox cookies database in private-profile")
+        get.return_value = public_preview()
+        response = app.test_client().post("/video-info", json={"url": RADIO_URL})
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("private-profile", response.get_data(as_text=True))
+        self.assertTrue(response.get_json()["availableFormats"]["image"])
+        run.assert_called_once()
+
+    @patch("server.subprocess.Popen")
+    @patch("server.requests.get")
+    @patch("server.subprocess.run")
+    def test_real_image_conversion_after_public_preview_does_not_run_yt_dlp_again(self, run, get, popen):
+        run.return_value = Mock(returncode=1, stdout="", stderr=SIGN_IN_ERROR)
+        get.return_value = public_preview()
+        client = app.test_client()
+        client.post("/video-info", json={"url": RADIO_URL})
+        source = io.BytesIO()
+        Image.new("RGB", (64, 36), "green").save(source, "JPEG")
+        for extension, encoding in (("png", "PNG"), ("jpg", "JPEG"), ("webp", "WEBP")):
+            with self.subTest(extension=extension):
+                get.side_effect = [
+                    Mock(status_code=404, content=source.getvalue()),
+                    Mock(status_code=200, content=b"not an image"),
+                    Mock(status_code=200, content=source.getvalue()),
+                ]
+                # Run the worker synchronously to avoid polling or sleeping.
+                def run_now(worker, *args):
+                    worker(*args)
+                    return Mock()
+
+                with patch.object(server.download_executor, "submit", side_effect=run_now):
+                    start = client.post("/download", json={"url": RADIO_URL, "format": extension})
+                sid = start.get_json()["session_id"]
+                progress = client.get(f"/download-progress/{sid}").get_json()
+                self.assertEqual(progress["status"], "complete")
+                self.assertEqual(progress["filename"], f"{sid}_Example song.{extension}")
+                self.assertEqual(get.call_args.args[0], "https://i.ytimg.com/vi/FQiMmwxM71w/hqdefault.jpg")
+                self.assertFalse(get.call_args.kwargs["allow_redirects"])
+                with client.get("/get-file/" + progress["filename"]) as response:
+                    self.assertEqual(len(response.data), progress["file_size_bytes"])
+                    with Image.open(io.BytesIO(response.data)) as image:
+                        self.assertEqual(image.format, encoding)
+                        self.assertEqual(image.size, (64, 36))
+                        image.verify()
+        run.assert_called_once()
+        popen.assert_not_called()
 
     @patch("server.requests.get")
     @patch("server.subprocess.run")

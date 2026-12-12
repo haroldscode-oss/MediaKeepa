@@ -65,15 +65,25 @@ npm install
 npm run build
 ```
 
-## YouTube authentication
+## YouTube downloads
 
-Some YouTube media requires an authenticated session. Provide Netscape-format cookies using one of these options:
+Paste a watch, Shorts, or share link. A link containing a radio mix selects just the linked video. **Image** saves the public thumbnail as PNG, JPG, or WebP independently of video extraction. **Video → MP4** uses FFmpeg to combine video and audio. Without FFmpeg, only MP4 streams that already include audio are eligible.
 
-- Place `youtube_cookies.txt` in the repository root; it is git-ignored.
-- Set `YT_COOKIES_FILE` to the cookies file path.
-- Set `YT_COOKIES_B64` to a base64-encoded cookies file.
+MediaKeepa uses yt-dlp with [JavaScript challenge support](https://github.com/yt-dlp/yt-dlp/wiki/EJS). On Windows, put Node.js 22 or newer, FFmpeg, and ffprobe on PATH or place their executables beside `yt-dlp.exe`. Other deployments can set `YT_DLP_JS_RUNTIME`, for example `node:/opt/node/bin/node`.
 
-MediaKeepa adds the configured cookies only to YouTube requests. TikTok also has an official-player fallback for public posts when its yt-dlp extractor is rejected.
+### If YouTube asks for sign-in
+
+YouTube can [challenge a server even for public videos](https://github.com/yt-dlp/yt-dlp/issues/15865). Try **Retry video and audio**. If a session is still required, configure it only on a private instance you control. Other users of that instance could use your session. [yt-dlp warns that using an account carries a risk of suspension](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies).
+
+- **Cookie file** — Follow [yt-dlp’s YouTube export instructions](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies). Save only YouTube cookies in Netscape format as `youtube_cookies.txt` beside `server.py`, then click **Retry video and audio**. MediaKeepa checks the file again without a restart. Keep it private and out of source control.
+- **Browser on the server** — With no cookie file present, you can explicitly enable yt-dlp’s `--cookies-from-browser` for individual YouTube videos. Use a dedicated profile signed in to YouTube. For example, start a stopped local instance from PowerShell with the following commands.
+
+```powershell
+$env:YT_COOKIES_FROM_BROWSER = "firefox"
+.\start-mediakeepa.ps1 -MediaKeepaHost 127.0.0.1
+```
+
+Browser access is off by default. To disable it, remove the environment variable and restart. For private deployments, `YT_COOKIES_FILE` sets an alternate file path and takes precedence. `YT_COOKIES_B64` supplies a base64-encoded file at startup. File and browser sources are never passed together. Signing in on a separate device does not sign in the server.
 
 ## Technology
 
