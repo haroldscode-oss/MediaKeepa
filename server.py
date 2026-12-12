@@ -2200,10 +2200,10 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
         # Find the downloaded file (it will have the session_id prefix)
         if player_download_path:
             downloaded_files = [player_download_path]
-        elif is_youtube_url(url) and file_extension == "mp4":
-            # Earlier attempts can leave .part files or separate audio/video tracks.
-            final_mp4 = os.path.join(temp_downloads_path, f"{session_id}_raw.mp4")
-            downloaded_files = [final_mp4] if os.path.isfile(final_mp4) else []
+        elif file_extension == "mkv" or (is_youtube_url(url) and file_extension == "mp4"):
+            # Only use the finished container, never a source track or a partial download.
+            final_video = os.path.join(temp_downloads_path, f"{session_id}_raw.{file_extension}")
+            downloaded_files = [final_video] if os.path.isfile(final_video) else []
         else:
             downloaded_files = glob.glob(os.path.join(temp_downloads_path, f"{session_id}_*"))
         print(f"Looking for files: {temp_downloads_path}\\{session_id}_*")
@@ -2661,7 +2661,15 @@ def download():
         # Video formats handling
         elif youtube and format_type == "mp4":
             command += youtube_mp4_options(quality_height)
-        elif format_type in ["mp4", "webm", "mkv"] and not is_image_format:
+        elif format_type == "mkv":
+            # A single stream with audio skips the merge step and still needs remuxing.
+            height = f"[height<={quality_height}]" if quality_height else ""
+            selector = f"bestvideo{height}+bestaudio/best{height}/best" if height else "bestvideo+bestaudio/best"
+            command += ["-f", selector, "--merge-output-format", "mkv", "--remux-video", "mkv"]
+            ffmpeg = find_ffmpeg()
+            if ffmpeg:
+                command += ["--ffmpeg-location", ffmpeg]
+        elif format_type in ["mp4", "webm"] and not is_image_format:
             if quality:
                 # Get best video at requested quality + best audio
                 if format_type == "webm":
@@ -2669,11 +2677,6 @@ def download():
                     format_string = f"bestvideo[height<={quality_filter}][ext=webm]+bestaudio[ext=webm]/bestvideo[height<={quality_filter}]+bestaudio/best[height<={quality_filter}]/best"
                     command += ["-f", format_string, "--merge-output-format", "webm"]
                     print(f"Download mode: Video (WEBM) - Quality: {quality}p with audio")
-                elif format_type == "mkv":
-                    # For MKV, get best available (MKV supports any codec)
-                    format_string = f"bestvideo[height<={quality_filter}]+bestaudio/best[height<={quality_filter}]/best"
-                    command += ["-f", format_string, "--merge-output-format", "mkv"]
-                    print(f"Download mode: Video (MKV) - Quality: {quality}p with audio")
                 else:  # mp4
                     format_string = f"bestvideo[height<={quality_filter}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={quality_filter}]+bestaudio/best[height<={quality_filter}]/best"
                     command += ["-f", format_string, "--merge-output-format", "mp4", "--recode-video", "mp4"]
@@ -2683,9 +2686,6 @@ def download():
                 if format_type == "webm":
                     command += ["-f", "bestvideo[ext=webm]+bestaudio[ext=webm]/bestvideo+bestaudio/best", "--merge-output-format", "webm"]
                     print("Download mode: Video (WEBM) - Best quality with audio")
-                elif format_type == "mkv":
-                    command += ["-f", "bestvideo+bestaudio/best", "--merge-output-format", "mkv"]
-                    print("Download mode: Video (MKV) - Best quality with audio")
                 else:  # mp4
                     command += ["-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best", "--merge-output-format", "mp4", "--recode-video", "mp4"]
                     print("Download mode: Video (MP4) - Best quality with audio")

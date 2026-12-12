@@ -89,6 +89,36 @@ class YouTubeCommandTests(unittest.TestCase):
             self.assertIn("bestvideo*[height<=1080][ext=mp4]+bestaudio[ext=m4a]", options[1])
             self.assertIn("--merge-output-format", options)
 
+    @patch("server.threading")
+    @patch("server.find_ffmpeg", return_value="ffmpeg")
+    def test_mkv_remuxes_single_streams_as_well_as_merging_tracks(self, _ffmpeg, threading):
+        for quality in ("720p", None):
+            with self.subTest(quality=quality):
+                response = app.test_client().post("/download", json={
+                    "url": RADIO_URL, "format": "mkv", "quality": quality,
+                })
+                self.assertEqual(response.get_json()["status"], "started")
+                command = threading.Thread.call_args.kwargs["args"][5]
+                for flag in ("--merge-output-format", "--remux-video"):
+                    self.assertEqual(command[command.index(flag) + 1], "mkv")
+                selector = command[command.index("-f") + 1]
+                self.assertEqual("[height<=720]" in selector, bool(quality))
+
+    @patch("server.subprocess.Popen")
+    def test_missing_mkv_does_not_rename_an_mp4(self, popen):
+        source = Path(server.temp_downloads_path) / "sample_raw.mp4"
+        source.write_bytes(b"source file")
+        server.download_progress["sample"] = {}
+        popen.return_value = Mock(stdout=io.StringIO(), stderr=io.StringIO(), returncode=0)
+        with patch("sys.platform", "win32"):
+            server.perform_download("sample", WATCH_URL, "mkv", "720p",
+                                    str(source.with_suffix("")), ["yt-dlp"])
+        progress = server.download_progress["sample"]
+        self.assertEqual(progress["status"], "error")
+        self.assertEqual(progress["message"], "File not found after download")
+        self.assertTrue(source.exists())
+        self.assertFalse(source.with_suffix(".mkv").exists())
+
     def test_youtube_commands_enable_javascript_solver(self):
         url = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
