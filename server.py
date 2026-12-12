@@ -141,6 +141,12 @@ YOUTUBE_PLAYER_CLIENTS = [
     "web_embedded",
     "web_safari",
 ]
+# A login response ends extraction. On Railway give yt-dlp the earlier
+# MediaKeepa clients together with its defaults during the same extraction.
+YOUTUBE_GUEST_CLIENTS = os.environ.get(
+    "YT_DLP_GUEST_CLIENTS",
+    "default,tv,android_vr,web_embedded,web_safari" if os.environ.get("RAILWAY_ENVIRONMENT_ID") else "",
+).strip()
 YOUTUBE_SIGN_IN_MESSAGE = "YouTube requires sign-in for video and audio on this connection."
 YOUTUBE_COOKIE_ERROR_MESSAGE = "MediaKeepa could not read the configured YouTube session. Check the browser profile or refresh the cookies file."
 YOUTUBE_COOKIES_FROM_BROWSER = os.environ.get("YT_COOKIES_FROM_BROWSER", "").strip()
@@ -288,6 +294,8 @@ def inject_youtube_cookies(command, url=None):
         elif YOUTUBE_COOKIES_FROM_BROWSER and youtube_video_id(url):
             # Only the server operator can opt in, and only for a canonical watch URL.
             options += ["--cookies-from-browser", YOUTUBE_COOKIES_FROM_BROWSER]
+        elif YOUTUBE_GUEST_CLIENTS and youtube_video_id(url) and "--extractor-args" not in command:
+            options += ["--extractor-args", f"youtube:player_client={YOUTUBE_GUEST_CLIENTS}"]
     command[idx:idx] = options
     return command
 

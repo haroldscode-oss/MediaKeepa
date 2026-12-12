@@ -21,8 +21,7 @@ import { toast } from "sonner"
 
 // Backend base URL detection.
 // In dev we proxy API calls through Vite, so we fall back to relative paths (empty base).
-const runtimeOrigin = window.location.origin
-const runtimeUrl = new URL(runtimeOrigin)
+const runtimeUrl = new URL(window.location.href)
 const isLocalhost =
   runtimeUrl.hostname.includes("localhost") ||
   runtimeUrl.hostname === "127.0.0.1" ||

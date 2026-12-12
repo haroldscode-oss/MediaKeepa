@@ -39,6 +39,7 @@ class YouTubeCommandTests(unittest.TestCase):
         self.enterContext(patch.object(server, "ROOT_DIR", Path(folder)))
         self.enterContext(patch.object(server, "temp_downloads_path", folder))
         self.enterContext(patch.object(server, "YOUTUBE_COOKIES_FROM_BROWSER", ""))
+        self.enterContext(patch.object(server, "YOUTUBE_GUEST_CLIENTS", ""))
         self.enterContext(patch.dict(os.environ, YT_COOKIES_FILE=""))
 
     def test_radio_link_uses_single_video_and_no_browser_session_by_default(self):
@@ -46,6 +47,19 @@ class YouTubeCommandTests(unittest.TestCase):
         self.assertEqual(command[-1], WATCH_URL)
         self.assertNotIn("--cookies", command)
         self.assertNotIn("--cookies-from-browser", command)
+
+    @patch("server.YOUTUBE_GUEST_CLIENTS", "default,tv,android_vr,web_embedded,web_safari")
+    def test_combined_players_only_apply_to_signed_out_youtube_extraction(self):
+        for args in (["--dump-json"], ["-f", "best"]):
+            command = build_yt_dlp_command(["yt-dlp", *args], RADIO_URL)
+            self.assertIn("youtube:player_client=default,tv,android_vr,web_embedded,web_safari", command)
+            self.assertEqual(command[-1], WATCH_URL)
+        explicit = build_yt_dlp_command(["yt-dlp"], RADIO_URL, "tv")
+        self.assertEqual(explicit.count("--extractor-args"), 1)
+        self.assertIn("youtube:player_client=tv", explicit)
+        self.assertNotIn("--extractor-args", build_yt_dlp_command(["yt-dlp"], "https://example.org/"))
+        with patch.object(server, "YOUTUBE_COOKIES_FROM_BROWSER", "firefox"):
+            self.assertNotIn("--extractor-args", build_yt_dlp_command(["yt-dlp"], RADIO_URL))
 
     @patch("server.YOUTUBE_COOKIES_FROM_BROWSER", "firefox:example")
     def test_browser_session_only_for_recognized_youtube_videos(self):
