@@ -1,5 +1,5 @@
 [build]
-builder = "nixpacks"
+builder = "NIXPACKS"
 
 [nixpacks]
 nixPkgsArchive = "e05605ec414618eab4a7a6aea8b38f6fbbcc8f08"
@@ -18,3 +18,7 @@ cmds = []
 
 [deploy]
 startCommand = "gunicorn -w 1 -b 0.0.0.0:${PORT:-8080} server:app"
+
+# US East (Virginia), matching the live web service.
+[environments.production.deploy.multiRegionConfig.us-east4-eqdc4a]
+numReplicas = 1
