@@ -152,7 +152,10 @@ YOUTUBE_SIGN_IN_MESSAGE = "YouTube requires sign-in for video and audio on this 
 YOUTUBE_COOKIE_ERROR_MESSAGE = "MediaKeepa could not read the configured YouTube session. Check the browser profile or refresh the cookies file."
 YOUTUBE_COOKIES_FROM_BROWSER = os.environ.get("YT_COOKIES_FROM_BROWSER", "").strip()
 FACEBOOK_SIGN_IN_MESSAGE = "Facebook requires sign-in to view this video. To download with MediaKeepa, use a Facebook link that plays while signed out."
-YOUTUBE_JS_RUNTIME = os.environ.get("YT_DLP_JS_RUNTIME", "node").strip()
+YOUTUBE_NODE = YOUTUBE_PROVIDER / "bin/node"
+YOUTUBE_JS_RUNTIME = os.environ.get(
+    "YT_DLP_JS_RUNTIME", f"node:{YOUTUBE_NODE}" if YOUTUBE_NODE.is_file() else "node",
+).strip()
 YOUTUBE_REMOTE_COMPONENT = os.environ.get(
     "YT_DLP_REMOTE_COMPONENT",
     "ejs:github",
