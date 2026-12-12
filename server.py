@@ -148,6 +148,7 @@ YOUTUBE_GUEST_CLIENTS = os.environ.get(
     "default,tv,android_vr,web_embedded,web_safari" if os.environ.get("RAILWAY_ENVIRONMENT_ID") else "",
 ).strip()
 YOUTUBE_SIGN_IN_MESSAGE = "YouTube requires sign-in for video and audio on this connection."
+YOUTUBE_GUEST_ONLY = os.environ.get("MEDIAKEEPA_YOUTUBE_GUEST_ONLY") == "1"
 YOUTUBE_COOKIE_ERROR_MESSAGE = "MediaKeepa could not read the configured YouTube session. Check the browser profile or refresh the cookies file."
 YOUTUBE_COOKIES_FROM_BROWSER = os.environ.get("YT_COOKIES_FROM_BROWSER", "").strip()
 FACEBOOK_SIGN_IN_MESSAGE = "Facebook requires sign-in to view this video. To download with MediaKeepa, use a Facebook link that plays while signed out."
@@ -220,7 +221,7 @@ def resolve_youtube_cookies():
 
 
 # Materialize the deployment secret only once. yt-dlp may update it during use.
-if os.environ.get("YT_COOKIES_B64") and not (
+if not YOUTUBE_GUEST_ONLY and os.environ.get("YT_COOKIES_B64") and not (
     os.environ.get("YT_COOKIES_FILE") and (ROOT_DIR / os.environ["YT_COOKIES_FILE"]).is_file()
 ):
     try:
@@ -288,10 +289,10 @@ def inject_youtube_cookies(command, url=None):
         options += ["--remote-components", YOUTUBE_REMOTE_COMPONENT]
 
     if "--cookies" not in command and "--cookies-from-browser" not in command:
-        cookie_file = resolve_youtube_cookies()
+        cookie_file = None if YOUTUBE_GUEST_ONLY else resolve_youtube_cookies()
         if cookie_file:
             options += ["--cookies", cookie_file]
-        elif YOUTUBE_COOKIES_FROM_BROWSER and youtube_video_id(url):
+        elif not YOUTUBE_GUEST_ONLY and YOUTUBE_COOKIES_FROM_BROWSER and youtube_video_id(url):
             # Only the server operator can opt in, and only for a canonical watch URL.
             options += ["--cookies-from-browser", YOUTUBE_COOKIES_FROM_BROWSER]
         elif YOUTUBE_GUEST_CLIENTS and youtube_video_id(url) and "--extractor-args" not in command:
@@ -361,6 +362,44 @@ def youtube_auth_error(output):
     return None
 
 
+class YouTubeAccessMonitor:
+    """Observe real extraction challenges without moving jobs or issuing extra requests."""
+
+    def __init__(self, window=300):
+        self.window = window
+        self.recent = {}
+        self.lock = threading.Lock()
+
+    def challenged(self, video_id):
+        with self.lock:
+            now = time.monotonic()
+            # Only the two newest distinct IDs are needed. Never log their values.
+            self.recent = {key: at for key, at in self.recent.items() if now - at < self.window}
+            was_multiple = len(self.recent) == 2
+            self.recent.pop(video_id, None)
+            self.recent[video_id] = now
+            if len(self.recent) > 2:
+                self.recent.pop(next(iter(self.recent)))
+            if not was_multiple and len(self.recent) == 2:
+                app.logger.warning("YouTube sign-in required for multiple videos. Region unchanged.")
+            return len(self.recent) == 2
+
+    def media_delivered(self):
+        with self.lock:
+            self.recent.clear()
+
+
+youtube_access = YouTubeAccessMonitor()
+
+
+def youtube_unavailable(url, message):
+    result = {"message": message, "watchUrl": canonical_video_url(url)}
+    video_id = youtube_video_id(url)
+    if message == YOUTUBE_SIGN_IN_MESSAGE and video_id:
+        result["multipleVideosAffected"] = youtube_access.challenged(video_id)
+    return result
+
+
 def fetch_public_youtube_preview(url, message=YOUTUBE_SIGN_IN_MESSAGE):
     if not youtube_video_id(url):
         return None
@@ -398,7 +437,7 @@ def fetch_public_youtube_preview(url, message=YOUTUBE_SIGN_IN_MESSAGE):
         "mediaType": "video",
         "availableFormats": {"video": False, "audio": False, "image": True},
         "extractor": "youtube",
-        "downloadUnavailable": {"message": message, "watchUrl": watch_url},
+        "downloadUnavailable": youtube_unavailable(watch_url, message),
     }
 
 
@@ -433,13 +472,20 @@ def download_youtube_thumbnail(video_id, extension, output_template):
     raise RuntimeError("YouTube did not return a public thumbnail for this video.")
 
 
-def youtube_authentication_response(message=YOUTUBE_SIGN_IN_MESSAGE):
-    return jsonify({
+def youtube_authentication_error(url, message):
+    error = {
         "status": "error",
         "code": "youtube_sign_in_required",
         "message": message,
         "retryable": False,
-    }), 503
+    }
+    if youtube_video_id(url):
+        error["downloadUnavailable"] = youtube_unavailable(url, message)
+    return error
+
+
+def youtube_authentication_response(url, message):
+    return jsonify(youtube_authentication_error(url, message)), 503
 
 
 def run_yt_dlp_with_clients(base_args, url, preferred_clients=None, log_prefix="yt-dlp", **kwargs):
@@ -1989,9 +2035,6 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
             success = True
             clients = []
 
-        import select
-        import sys
-
         for idx, client in enumerate(clients):
             command = build_yt_dlp_command(base_command, url, client)
             client_label = client or "default"
@@ -2006,70 +2049,24 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
             process = subprocess.Popen(
                 command,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                # Drain one pipe to EOF. A final sign-in error can otherwise be lost
+                # when a child exits with unread stderr or a full pipe on Windows.
+                stderr=subprocess.STDOUT,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1
             )
 
-            stdout_lines = []
-            stderr_lines = []
-
-            if sys.platform == 'win32':
-                for line in process.stdout:
-                    stdout_lines.append(line)
-                    print(line.strip())
-
-                    if '[download]' in line and '%' in line:
-                        try:
-                            if line.strip().startswith('[download]'):
-                                parts = line.split()
-                                for part in parts:
-                                    if '%' in part:
-                                        percent_str = part.replace('%', '')
-                                        progress_value = float(percent_str)
-                                        download_progress[session_id]['progress'] = min(progress_value, 100)
-                                        download_progress[session_id]['message'] = f'Downloading... {progress_value:.1f}%'
-                                        break
-                        except Exception:
-                            pass
-
-                stderr_output = process.stderr.read()
-                if stderr_output:
-                    stderr_lines = stderr_output.split('\n')
-            else:
-                while True:
-                    reads = [process.stdout.fileno(), process.stderr.fileno()]
-                    ret = select.select(reads, [], [])
-
-                    for fd in ret[0]:
-                        if fd == process.stdout.fileno():
-                            line = process.stdout.readline()
-                            if line:
-                                stdout_lines.append(line)
-                                print(line.strip())
-
-                                if '[download]' in line and '%' in line:
-                                    try:
-                                        if line.strip().startswith('[download]'):
-                                            parts = line.split()
-                                            for part in parts:
-                                                if '%' in part:
-                                                    percent_str = part.replace('%', '')
-                                                    progress_value = float(percent_str)
-                                                    download_progress[session_id]['progress'] = min(progress_value, 100)
-                                                    download_progress[session_id]['message'] = f'Downloading... {progress_value:.1f}%'
-                                                    break
-                                    except Exception:
-                                        pass
-                        if fd == process.stderr.fileno():
-                            line = process.stderr.readline()
-                            if line:
-                                stderr_lines.append(line)
-
-                    if process.poll() is not None:
-                        break
+            all_output = []
+            for line in process.stdout:
+                all_output.append(line)
+                match = re.match(r"\s*\[download\]\s+([\d.]+)%", line)
+                if match:
+                    progress_value = min(float(match.group(1)), 100)
+                    download_progress[session_id].update(
+                        progress=progress_value, message=f"Downloading... {progress_value:.1f}%",
+                    )
 
             process.wait()
 
@@ -2080,7 +2077,6 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
                     print(f"✅ download: client '{client_label}' succeeded")
                 break
 
-            all_output = stderr_lines + stdout_lines
             process_output = "\n".join(all_output)
             if is_facebook_sign_in_error(process_output):
                 download_progress[session_id].update(
@@ -2088,9 +2084,16 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
                 )
                 return
             if is_youtube_url(url) and (auth_error := youtube_auth_error(process_output)):
-                download_progress[session_id].update(
-                    status="error", message=auth_error, progress=0,
-                )
+                error = youtube_authentication_error(url, auth_error)
+                # Keep the title for thumbnails, but never serve the previous
+                # format list on Retry. Only invalidate the snapshot this job used.
+                if cache_entry and "downloadUnavailable" in error:
+                    cache_entry["info"] = {
+                        **cache_entry.get("info", {}),
+                        "downloadUnavailable": error["downloadUnavailable"],
+                        "availableFormats": {"video": False, "audio": False, "image": True},
+                    }
+                download_progress[session_id].update(error, progress=0)
                 return
             technical_error = ""
             for line in all_output:
@@ -2266,6 +2269,9 @@ def perform_download(session_id, url, format_type, quality, output_template, bas
             os.rename(original_file, sanitized_file_path)
             print(f"📦 Final filename: {sanitized_filename}")
         
+        if not is_image_format and youtube_video_id(url):
+            youtube_access.media_delivered()
+
         # Publish the filename and size together so a poll cannot see a partial result.
         download_progress[session_id].update(
             status="complete", progress=100, message="Download complete!",
@@ -3171,7 +3177,7 @@ def video_info():
             # Retain the title for image downloads, but always recheck media access on retry.
             video_cache[cache_key] = {"timestamp": time.time(), "info": preview}
             return jsonify(preview)
-        return youtube_authentication_response(str(exc))
+        return youtube_authentication_response(url, str(exc))
     except TikTokPlayerUnavailable as e:
         print(f"TikTok player unavailable: {e}")
         return jsonify({
@@ -3243,7 +3249,7 @@ def get_video_url():
     except FacebookAuthenticationRequired:
         return facebook_authentication_response()
     except YouTubeAuthenticationRequired as exc:
-        return youtube_authentication_response(str(exc))
+        return youtube_authentication_response(url, str(exc))
     except subprocess.TimeoutExpired:
         return jsonify({
             "status": "error",

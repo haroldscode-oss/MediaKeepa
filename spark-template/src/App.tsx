@@ -33,12 +33,12 @@ const portSegment = defaultApiPort ? `:${defaultApiPort}` : ""
 const productionBase = `${runtimeUrl.protocol}//${resolvedHost}${portSegment}`
 const API_URL = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? devApiUrl || "" : productionBase)
 
-// The public site only offers a link. It never probes or calls a visitor's local API.
-const isPublicSite = ["www.mediakeepa.com", "mediakeepa.com"].includes(runtimeUrl.hostname)
-const localDownloader = "http://127.0.0.1:8080/downloader"
-const initialVideoId = runtimeUrl.origin + runtimeUrl.pathname === localDownloader
-  ? /^#youtube=([A-Za-z0-9_-]{11})$/.exec(runtimeUrl.hash)?.[1]
-  : undefined
+// Honor existing local bookmarks only on the loopback installation.
+const isLoopback = ["localhost", "127.0.0.1", "[::1]"].includes(runtimeUrl.hostname)
+const handoff = isLoopback && runtimeUrl.pathname === "/downloader"
+  ? new URLSearchParams(runtimeUrl.hash.slice(1))
+  : new URLSearchParams()
+const initialVideoId = /^[A-Za-z0-9_-]{11}$/.exec(handoff.get("youtube") ?? "")?.[0]
 const initialVideoUrl = initialVideoId ? `https://www.youtube.com/watch?v=${initialVideoId}` : ""
 
 type FormatType = "mp4" | "webm" | "mkv" | "mp3" | "m4a" | "flac" | "jpg" | "png" | "webp"
@@ -56,6 +56,10 @@ const IMAGE_FORMATS: FormatType[] = ["png", "jpg", "webp"]
 const CAPTION_FORMATS: CaptionFormat[] = ["txt", "srt", "vtt"]
 const QUALITY_OPTIONS: Quality[] = ["8K", "4K", "2K", "1440p", "1080p", "720p", "480p", "360p", "240p", "144p"]
 const BITRATE_OPTIONS: Bitrate[] = ["320kbps", "256kbps", "192kbps", "160kbps", "128kbps", "96kbps", "64kbps"]
+const initialAudio = AUDIO_FORMATS.find(format => format === handoff.get("format"))
+const initialVideo = VIDEO_FORMATS.find(format => format === handoff.get("format")) ?? "mp4"
+const initialQuality = QUALITY_OPTIONS.find(quality => quality === handoff.get("quality"))
+const initialBitrate = BITRATE_OPTIONS.find(bitrate => bitrate === handoff.get("bitrate"))
 const POPULAR_LANGUAGE_CODES = ["en", "es", "hi", "pt", "ru", "ja", "de", "fr", "it", "ko"] as const
 
 const selectTopLanguages = (languages: Language[]): Language[] => {
@@ -111,6 +115,38 @@ const TOAST_IDS = {
   captionDownloadError: "caption-download-error",
 } as const
 
+type YouTubeBlock = { message: string; watchUrl: string; multipleVideosAffected?: boolean }
+
+function YouTubeRecovery({ blocked, thumbnail, retry, busy }: {
+  blocked: YouTubeBlock
+  thumbnail: boolean
+  retry: () => void
+  busy: boolean
+}) {
+  const validWatchUrl = /^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11}$/.test(blocked.watchUrl)
+  const publicMessage = blocked.multipleVideosAffected
+    ? "YouTube is limiting video and audio downloads for several videos right now."
+    : "Video and audio are currently unavailable for this YouTube link."
+  return (
+    <div className="space-y-2 text-sm text-muted-foreground">
+      <p role="status">
+        {isLoopback ? blocked.message : publicMessage}
+        {thumbnail && " You can still download the thumbnail."}
+      </p>
+      <div className="flex flex-wrap gap-x-4 gap-y-2 font-medium text-foreground">
+        <button className="underline disabled:opacity-50" type="button" disabled={busy} onClick={retry}>
+          Retry video and audio
+        </button>
+        {validWatchUrl && (
+          <a className="underline" href={blocked.watchUrl} target="_blank" rel="noopener noreferrer">
+            Watch on YouTube
+          </a>
+        )}
+      </div>
+    </div>
+  )
+}
+
 type VideoInfo = {
   title: string
   thumbnail: string
@@ -125,7 +161,7 @@ type VideoInfo = {
   availableQualities?: Quality[]
   availableBitrates?: Bitrate[]
   extractor?: string
-  downloadUnavailable?: { message: string; watchUrl: string }
+  downloadUnavailable?: YouTubeBlock
 }
 
 type DownloadProgress = {
@@ -140,6 +176,8 @@ function DownloaderPage() {
   const [url, setUrl] = useState(initialVideoUrl)
   const [isLoading, setIsLoading] = useState(false)
   const [videoInfo, setVideoInfo] = useState<VideoInfo | null>(null)
+  const [blockedWithoutPreview, setBlockedWithoutPreview] = useState<YouTubeBlock | null>(null)
+  const lookupRef = useRef<AbortController | null>(null)
   const [selectedFormat, setSelectedFormat] = useState<FormatType | null>(null)
   const [selectedQuality, setSelectedQuality] = useState<Quality | null>(null)
   const [selectedBitrate, setSelectedBitrate] = useState<Bitrate | null>(null)
@@ -180,6 +218,10 @@ function DownloaderPage() {
   }
 
   useEffect(() => {
+    lookupRef.current?.abort()
+    setIsLoading(false)
+    setBlockedWithoutPreview(null)
+    setVideoInfo(null)
     if (url.length > 10) {
       const timer = setTimeout(() => {
         fetchVideoInfo(url)
@@ -236,6 +278,10 @@ function DownloaderPage() {
   }
 
   const fetchVideoInfo = async (videoUrl: string) => {
+    lookupRef.current?.abort()
+    const lookup = new AbortController()
+    lookupRef.current = lookup
+    setBlockedWithoutPreview(null)
     setIsLoading(true)
     setError("")
     setFacebookSignInUrl("")
@@ -259,6 +305,7 @@ function DownloaderPage() {
       
       const response = await fetch(`${API_URL}/video-info`, {
         method: 'POST',
+        signal: lookup.signal,
         headers: {
           'Content-Type': 'application/json',
         },
@@ -266,6 +313,12 @@ function DownloaderPage() {
       })
 
       const data = await response.json()
+      if (lookup.signal.aborted) return
+      if (data.code === "youtube_sign_in_required" && data.downloadUnavailable) {
+        setVideoInfo(null)
+        setBlockedWithoutPreview(data.downloadUnavailable)
+        return
+      }
 
       if (response.status === 403 && data.code === "facebook_sign_in_required") {
         const link = new URL(videoUrl)
@@ -308,10 +361,15 @@ function DownloaderPage() {
       setAvailableQualities(QUALITY_OPTIONS)
       setAvailableBitrates(BITRATE_OPTIONS)
 
-      if (initialVideoUrl && videoUrl === initialVideoUrl && data.availableFormats?.video) {
-        setSelectedFormat("mp4")
-        const quality = QUALITY_OPTIONS.find(option => data.availableQualities?.includes(option))
-        setSelectedQuality(quality ?? null)
+      if (initialVideoUrl && videoUrl === initialVideoUrl && !data.downloadUnavailable) {
+        if (initialAudio && data.availableFormats?.audio) {
+          setSelectedFormat(initialAudio)
+          setSelectedBitrate(initialBitrate ?? "192kbps")
+        } else if (data.availableFormats?.video) {
+          setSelectedFormat(initialVideo)
+          const quality = QUALITY_OPTIONS.find(option => data.availableQualities?.includes(option))
+          setSelectedQuality(initialQuality ?? quality ?? null)
+        }
       }
       
       // Log what was detected (for debugging) but don't limit the UI
@@ -347,6 +405,7 @@ function DownloaderPage() {
         title: data.title || 'Untitled Video'
       })
     } catch (err) {
+      if (lookup.signal.aborted) return
       console.error('Error fetching video info:', err)
       setError(err instanceof Error ? err.message : "Failed to fetch media information. Please check the URL and try again.")
       toast.error("Failed to fetch media information", {
@@ -354,7 +413,7 @@ function DownloaderPage() {
       })
       setVideoInfo(null)
     } finally {
-      setIsLoading(false)
+      if (lookupRef.current === lookup) setIsLoading(false)
     }
   }
 
@@ -648,6 +707,20 @@ function DownloaderPage() {
             clearInterval(pollIntervalRef.current)
             pollIntervalRef.current = null
           }
+          if (data.code === "youtube_sign_in_required" && data.downloadUnavailable) {
+            // A preview can succeed even when YouTube later refuses the file.
+            if (elapsedTimerRef.current !== null) {
+              clearInterval(elapsedTimerRef.current)
+              elapsedTimerRef.current = null
+            }
+            setVideoInfo(previous => previous && { ...previous, downloadUnavailable: data.downloadUnavailable })
+            setAvailableTabs({ video: false, audio: false, captions: false, image: true })
+            handleTabChange()
+            setIsDownloading(false)
+            downloadInFlightRef.current = false
+            toast.dismiss(TOAST_IDS.downloadStart)
+            return
+          }
           throw new Error(data.message || 'Download failed')
         }
         
@@ -688,9 +761,6 @@ function DownloaderPage() {
      (availableTabs.image && isImageFormat))
   const shouldShowRecentUrls = !url && !isLoading && !videoInfo && isInputFocused
   const canStartDownload = Boolean(canDownload && !isDownloading)
-  const localVideoId = isPublicSite && videoInfo?.downloadUnavailable
-    ? /^https:\/\/www\.youtube\.com\/watch\?v=([A-Za-z0-9_-]{11})$/.exec(videoInfo.downloadUnavailable.watchUrl)?.[1]
-    : undefined
 
   const handleCaptionsClick = async () => {
     setCaptionsSelected(true)
@@ -968,6 +1038,7 @@ function DownloaderPage() {
               <Input
                 type="text"
                 placeholder="Paste video URL here..."
+                readOnly={isDownloading}
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
                 onFocus={() => setIsInputFocused(true)}
@@ -979,6 +1050,7 @@ function DownloaderPage() {
                 <button
                   type="button"
                   onClick={handleClearUrl}
+                  disabled={isDownloading}
                   className="absolute right-3 top-1/2 -translate-y-1/2 rounded-full p-1 text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
                   aria-label="Clear URL"
                 >
@@ -1008,6 +1080,10 @@ function DownloaderPage() {
           </div>
 
           <AnimatePresence mode="wait">
+            {!isLoading && blockedWithoutPreview && (
+              <YouTubeRecovery key="blocked" blocked={blockedWithoutPreview} thumbnail={false} busy={isDownloading}
+                retry={() => fetchVideoInfo(url)} />
+            )}
             {isLoading && (
               <motion.div
                 key="loading"
@@ -1045,43 +1121,14 @@ function DownloaderPage() {
                 </Card>
 
                 {videoInfo.downloadUnavailable && (
-                  <div className="space-y-2 text-sm text-muted-foreground">
-                    <p role="status">
-                      {videoInfo.downloadUnavailable.message} You can still download the thumbnail.
-                    </p>
-                    <div className="flex flex-wrap gap-x-4 gap-y-2 font-medium text-foreground">
-                      <button className="underline disabled:opacity-50" type="button" disabled={isDownloading} onClick={() => fetchVideoInfo(url)}>
-                        Retry video and audio
-                      </button>
-                      <a className="underline" href={videoInfo.downloadUnavailable.watchUrl} target="_blank" rel="noopener noreferrer">
-                        Watch on YouTube
-                      </a>
-                    </div>
-                    {localVideoId && (
-                      <p>
-                        For MP4, start MediaKeepa on this computer, then{" "}
-                        <a className="font-medium text-foreground underline" href={`${localDownloader}#youtube=${localVideoId}`} target="_blank" rel="noopener noreferrer">
-                          Open in local MediaKeepa
-                        </a>
-                        . The download uses this computer’s connection.
-                      </p>
-                    )}
-                    {!isPublicSite && <details>
-                      <summary className="cursor-pointer">How to enable video and audio</summary>
-                      <p className="mt-2">
-                        On a private MediaKeepa server, follow{" "}
-                        <a className="underline" href="https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies" target="_blank" rel="noopener noreferrer">
-                          yt-dlp’s cookie export instructions
-                        </a>
-                        . Save the file as <code>youtube_cookies.txt</code> beside <code>server.py</code>, then retry.
-                        Keep it private. Anyone with access to the server can use this session.
-                      </p>
-                    </details>}
-                  </div>
+                  <YouTubeRecovery blocked={videoInfo.downloadUnavailable} thumbnail busy={isDownloading}
+                    retry={() => fetchVideoInfo(url)} />
                 )}
 
                 {Object.values(availableTabs).some(Boolean) && <Tabs
+                  key={videoInfo.downloadUnavailable ? "thumbnail" : "formats"}
                   defaultValue={
+                    initialAudio && url === initialVideoUrl && availableTabs.audio ? "audio" :
                     availableTabs.video ? "video" : 
                     availableTabs.audio ? "audio" : 
                     availableTabs.captions ? "captions" :

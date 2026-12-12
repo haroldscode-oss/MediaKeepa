@@ -33,6 +33,7 @@ def public_preview():
 
 class YouTubeCommandTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(server, "youtube_access", server.YouTubeAccessMonitor()))
         self.enterContext(patch.dict(server.video_cache, clear=True))
         self.enterContext(patch.dict(server.download_progress, clear=True))
         folder = self.enterContext(tempfile.TemporaryDirectory())
@@ -47,6 +48,46 @@ class YouTubeCommandTests(unittest.TestCase):
         self.assertEqual(command[-1], WATCH_URL)
         self.assertNotIn("--cookies", command)
         self.assertNotIn("--cookies-from-browser", command)
+
+    @patch("server.requests.get")
+    @patch("server.subprocess.run")
+    def test_different_public_videos_detect_a_wider_block_without_breaking_ping(self, run, get):
+        run.return_value = Mock(returncode=1, stdout="", stderr=SIGN_IN_ERROR)
+        get.return_value = public_preview()
+        client = app.test_client()
+        for url, multiple in [(RADIO_URL, False), (WATCH_URL, False),
+                              ("https://youtu.be/gu1Ir1-SQKQ", True)]:
+            data = client.post("/video-info", json={"url": url}).get_json()
+            self.assertEqual(data["downloadUnavailable"]["multipleVideosAffected"], multiple)
+            self.assertTrue(data["availableFormats"]["image"])
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(client.get("/ping").get_json()["status"], "ok")
+
+    def test_challenge_window_expires_and_resets_after_a_completed_download(self):
+        detector = server.youtube_access
+        with patch("server.time.monotonic", side_effect=[0, 301, 302, 303, 304]):
+            self.assertFalse(detector.challenged("one"))
+            self.assertFalse(detector.challenged("two"))
+            self.assertTrue(detector.challenged("three"))
+            self.assertTrue(detector.challenged("four"))
+            self.assertEqual(len(detector.recent), 2)
+            detector.media_delivered()
+            self.assertFalse(detector.challenged("three"))
+
+    def test_cookie_errors_do_not_count_as_an_upstream_challenge(self):
+        result = server.youtube_unavailable(WATCH_URL, server.YOUTUBE_COOKIE_ERROR_MESSAGE)
+        self.assertNotIn("multipleVideosAffected", result)
+        self.assertFalse(server.youtube_access.recent)
+
+    @patch("server.YOUTUBE_GUEST_ONLY", True)
+    @patch("server.YOUTUBE_COOKIES_FROM_BROWSER", "firefox:someone")
+    def test_local_downloader_never_uses_configured_session(self):
+        (server.ROOT_DIR / "youtube_cookies.txt").touch()
+        for args in (["--dump-json"], ["-f", "best"]):
+            command = build_yt_dlp_command(["yt-dlp", *args], RADIO_URL)
+            self.assertIn("--ignore-config", command)
+            self.assertNotIn("--cookies", command)
+            self.assertNotIn("--cookies-from-browser", command)
 
     @patch("server.YOUTUBE_GUEST_CLIENTS", "default,tv,android_vr,web_embedded,web_safari")
     def test_combined_players_only_apply_to_signed_out_youtube_extraction(self):
@@ -174,9 +215,45 @@ class YouTubeCommandTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.get_json()["code"], "youtube_sign_in_required")
+        self.assertEqual(response.get_json()["downloadUnavailable"]["watchUrl"], url)
         self.assertIn("requires sign-in", response.get_json()["message"])
         self.assertFalse(response.get_json()["retryable"])
         run.assert_called_once()
+
+    @patch("server.subprocess.Popen")
+    @patch("server.subprocess.run")
+    def test_blocked_job_preserves_recovery_and_forces_fresh_metadata(self, run, popen):
+        url = "https://www.youtube.com/watch?v=gu1Ir1-SQKQ"
+        run.return_value = Mock(returncode=0, stdout=json.dumps({
+            "id": "gu1Ir1-SQKQ", "title": "Test song", "extractor": "youtube",
+        }))
+        client = app.test_client()
+        first = client.post("/video-info", json={"url": url}).get_json()
+        self.assertTrue(first["availableFormats"]["video"])
+        entry = next(iter(server.video_cache.values()))
+        for fmt in ("mp4", "mp3"):
+            with self.subTest(fmt=fmt):
+                server.download_progress["demo"] = {}
+                popen.return_value = Mock(
+                    stdout=io.StringIO("[download] 13.1% of 12MiB\n" + SIGN_IN_ERROR),
+                    returncode=1,
+                )
+                server.perform_download("demo", url, fmt, None, "unused", ["yt-dlp"], cache_entry=entry)
+                result = client.get("/download-progress/demo").get_json()
+                self.assertEqual(result["status"], "error")
+                self.assertEqual(result["code"], "youtube_sign_in_required")
+                self.assertEqual(result["downloadUnavailable"]["watchUrl"], url)
+                self.assertEqual(result["progress"], 0)
+                self.assertEqual(entry["info"]["title"], "Test song")
+                self.assertFalse(entry["info"]["availableFormats"]["video"])
+                self.assertTrue(entry["info"]["availableFormats"]["image"])
+                self.assertEqual(popen.call_args.kwargs["stderr"], server.subprocess.STDOUT)
+                fresh = client.post("/video-info", json={"url": url}).get_json()
+                self.assertNotIn("downloadUnavailable", fresh)
+                self.assertTrue(fresh["availableFormats"]["video"])
+                entry = next(iter(server.video_cache.values()))
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(popen.call_count, 2)
 
     @patch("server.requests.get")
     @patch("server.subprocess.run")

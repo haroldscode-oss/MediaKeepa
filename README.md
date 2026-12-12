@@ -73,7 +73,7 @@ MediaKeepa uses yt-dlp with [JavaScript challenge support](https://github.com/yt
 
 ### If YouTube asks for sign-in
 
-When YouTube declines a signed-out request from MediaKeepa.com, the site can still offer a public thumbnail. If you have MediaKeepa installed on the same computer, start it on port 8080 and select **Open in local MediaKeepa**. The link passes the video ID to the local downloader. Check the selected MP4 quality and click **Download MP4**. This uses your computer’s connection and requires the local app to be running. The public site never receives your local session or the downloaded video.
+MediaKeepa.com offers **Retry video and audio** and **Watch on YouTube**, with a thumbnail when available. If YouTube requests sign-in for two distinct video IDs in five minutes, the message identifies a wider issue. This signal never changes the Railway region or disables other downloads.
 
 YouTube can [challenge a server even for public videos](https://github.com/yt-dlp/yt-dlp/issues/15865). Try **Retry video and audio**. If a session is still required, configure it only on a private instance you control. Other users of that instance could use your session. [yt-dlp warns that using an account carries a risk of suspension](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies).
 
