@@ -128,11 +128,98 @@ def refine(image, probability):
     return result
 
 
+def _edge_colors(samples, selected, weights):
+    """Nearby solid colors, with less influence from distant or noisy samples."""
+    w = selected * weights
+    count = w.sum(axis=1, keepdims=True)
+    w /= np.maximum(count, 1e-6)
+    center = np.einsum("ij,ijk->ik", w, samples)
+    diff = samples - center[:, None, :]
+    spread = np.einsum("ij,ijk,ijk->i", w, diff, diff)
+    # One stray sample should have little influence. Three coherent samples
+    # are useful even on a broad edge where all of them are several pixels away.
+    support = np.minimum(np.count_nonzero(w, axis=1).astype(np.float32) / 3, 1)
+    return center, spread, support
+
+
+def _unmix(colors, opacity, samples, sample_alpha, weights):
+    # At a photographed edge C is approximately a*F + (1-a)*B. Saving C
+    # unmodified with a soft alpha would blend the old background in again.
+    fg, fg_var, fg_support = _edge_colors(samples, sample_alpha >= 252, weights)
+    bg, bg_var, bg_support = _edge_colors(samples, sample_alpha <= 3, weights)
+    direction = fg - bg
+    contrast = np.sum(direction * direction, axis=1)
+    projection = np.sum((colors - bg) * direction, axis=1) / np.maximum(contrast, 1e-6)
+    coverage = np.clip(projection, 0, 1)
+    residual = colors - (bg + coverage[:, None] * direction)
+
+    # Skip weak color boundaries, inconsistent neighborhoods, and pixels
+    # whose color is unrelated to either side (e.g. a different-colored hair).
+    confidence = fg_support * bg_support
+    confidence *= contrast / (contrast + 4 * (fg_var + bg_var) + 0.004)
+    confidence *= np.clip((contrast - 0.003) / 0.012, 0, 1)
+    confidence *= np.clip((0.35 - np.abs(coverage - opacity)) / 0.25, 0, 1)
+    confidence *= np.clip(1 - np.sum(residual * residual, axis=1) / (0.006 + 0.018 * contrast), 0, 1)
+
+    # Keep local texture. Correct along the color difference only, with a
+    # strict upper bound near the opaque core. The neural mask never changes.
+    amount = confidence * np.minimum(1 - coverage, 1.25 * (1 - opacity))
+    corrected = colors + np.clip(amount[:, None] * direction, -0.45, 0.45)
+    return np.rint(255 * np.clip(corrected, 0, 1)).astype(np.uint8)
+
+
+def finish_edges(image, alpha):
+    """Remove color fringes without cutting into the subject or changing opacity."""
+    result = image.copy()
+    result.putalpha(alpha)
+    width, height = image.size
+    radius = min(20, max(6, round(5 * max(width, height) / SIZE)))
+    # Sample in eight directions at several distances on both sides of the edge.
+    distances = sorted({1, 2, (radius + 1) // 2, radius})
+    offsets = np.array([(dy * r, dx * r) for r in distances
+                        for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dy or dx])
+    weights = (1 / np.sqrt(1 + (offsets ** 2).sum(axis=1))).astype(np.float32)
+    for y in range(0, height, TILE):
+        for x in range(0, width, TILE):
+            right, bottom = min(width, x + TILE), min(height, y + TILE)
+            rect = (x, y, right, bottom)
+            a = np.asarray(alpha.crop(rect))
+            rows, cols = np.nonzero((a > 0) & (a < 255))
+            if not rows.size:
+                continue
+            x0, y0 = max(0, x - radius), max(0, y - radius)
+            area = (x0, y0, min(width, right + radius), min(height, bottom + radius))
+            source = np.asarray(image.crop(area))
+            mask = np.asarray(alpha.crop(area))
+            # A pre-existing transparent PNG already has straight foreground RGB.
+            # Do not estimate colors from its invisible or translucent pixels.
+            opaque = source[:, :, 3] == 255
+            usable = opaque[rows + y - y0, cols + x - x0]
+            rows, cols = rows[usable], cols[usable]
+            if not rows.size or not np.any(mask <= 3) or not np.any(mask >= 252):
+                continue
+            tile = np.array(result.crop(rect))
+            # Bound peak memory even on large images with many soft pixels.
+            for start in range(0, rows.size, 4096):
+                i, j = rows[start:start+4096], cols[start:start+4096]
+                sy = i[:, None] + y - y0 + offsets[:, 0]
+                sx = j[:, None] + x - x0 + offsets[:, 1]
+                inside = (sy >= 0) & (sx >= 0) & (sy < mask.shape[0]) & (sx < mask.shape[1])
+                np.clip(sy, 0, mask.shape[0] - 1, out=sy)
+                np.clip(sx, 0, mask.shape[1] - 1, out=sx)
+                valid_weights = weights * (inside & opaque[sy, sx])
+                tile[i, j, :3] = _unmix(
+                    tile[i, j, :3].astype(np.float32) / 255, a[i, j].astype(np.float32) / 255,
+                    source[sy, sx, :3].astype(np.float32) / 255, mask[sy, sx], valid_weights)
+            result.paste(Image.fromarray(tile), (x, y))
+    return result
+
+
 def remove(image_bytes):
     with _inference:
         with Image.open(BytesIO(image_bytes)) as source:
             image = ImageOps.exif_transpose(source).convert("RGBA")
-        image.putalpha(refine(image, predict(image)))
+        image = finish_edges(image, refine(image, predict(image)))
         output = BytesIO()
         image.save(output, format="PNG")
         return output.getvalue()

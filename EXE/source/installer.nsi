@@ -9,11 +9,11 @@ ManifestDPIAware true
 SetCompressor /SOLID lzma
 SetCompressorDictSize 16
 InstallDir "$LOCALAPPDATA\Programs\MediaKeepa"
-BrandingText "MediaKeepa Desktop  1.2"
-VIProductVersion "1.2.0.0"
+BrandingText "MediaKeepa Desktop  1.3"
+VIProductVersion "1.3.0.0"
 VIAddVersionKey "ProductName" "MediaKeepa"
 VIAddVersionKey "FileDescription" "MediaKeepa Setup"
-VIAddVersionKey "FileVersion" "1.2.0"
+VIAddVersionKey "FileVersion" "1.3.0"
 VIAddVersionKey "LegalCopyright" "MediaKeepa"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MediaKeepaDesktop"
 !define MUI_ICON "${BUILD}\MediaKeepa.ico"
@@ -127,7 +127,7 @@ activate:
     CreateShortcut "$DESKTOP\MediaKeepa.lnk" "$INSTDIR\App\MediaKeepa.exe"
     CreateShortcut "$SMPROGRAMS\MediaKeepa.lnk" "$INSTDIR\App\MediaKeepa.exe"
     WriteRegStr HKCU "${KEY}" "DisplayName" "MediaKeepa"
-    WriteRegStr HKCU "${KEY}" "DisplayVersion" "1.2.0"
+    WriteRegStr HKCU "${KEY}" "DisplayVersion" "1.3.0"
     WriteRegStr HKCU "${KEY}" "Publisher" "MediaKeepa"
     WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\App\MediaKeepa.exe"

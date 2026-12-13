@@ -67,6 +67,53 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(saved.size, (70, 40))
             self.assertEqual(saved.getpixel((15, 10)), (4, 10, 20, 255))
 
+    def test_clean_edges_when_moved_to_white_and_black(self):
+        # The true foreground is known here, so we can measure the composite
+        # error instead of treating an arbitrary increase in contrast as success.
+        mask = np.tile(np.array([0]*9 + [20, 60, 98, 157, 194, 240] + [255]*9, np.uint8), (57, 1))
+        alpha = mask[:, :, None].astype(np.float32) / 255
+        soft = (mask > 0) & (mask < 255)
+        cases = [([35, 29, 47], [245, 241, 255]), ([239, 235, 222], [17, 18, 12]),
+                 ([60, 110, 86], [131, 19, 172]), ([130, 145, 175], [47, 50, 32])]
+        for fg, old_bg in cases:
+            captured = np.rint(alpha * fg + (1-alpha) * old_bg).astype(np.uint8)
+            source = Image.fromarray(captured).convert("RGBA")
+            result = np.asarray(bg.finish_edges(source, Image.fromarray(mask)))
+            np.testing.assert_array_equal(result[:, :, 3], mask)
+            np.testing.assert_array_equal(result[:, :, :3][~soft], captured[~soft])
+            for new_bg in (0, 255):
+                with self.subTest(fg=fg, new_bg=new_bg):
+                    truth = np.rint(alpha * fg + (1-alpha) * new_bg)
+                    before = np.rint(alpha * captured + (1-alpha) * new_bg)
+                    after = np.rint(alpha * result[:, :, :3] + (1-alpha) * new_bg)
+                    old_error = np.abs(before - truth)[soft].mean()
+                    self.assertLess(np.abs(after - truth)[soft].mean(), 0.25 * old_error)
+
+    def test_ambiguous_colors_and_existing_transparency_are_preserved(self):
+        mask = np.zeros((23, 33), dtype=np.uint8)
+        mask[:, 16] = 128
+        mask[:, 17:] = 255
+        rgba = np.full((23, 33, 4), 255, dtype=np.uint8)
+        rgba[:, :16, :3] = 0
+        rgba[:, 16, :3] = [12, 190, 32]  # A strand with an unrelated hue
+        rgba[4:10, 16, :] = [130, 130, 130, 128]  # Soft edge from a PNG
+        result = np.asarray(bg.finish_edges(Image.fromarray(rgba), Image.fromarray(mask)))
+        np.testing.assert_array_equal(result[:, :, :3], rgba[:, :, :3])
+        # Even hidden RGB values must not be treated as a real background.
+        rgba[:, :16, 3] = 0
+        rgba[:, 16] = [128, 128, 128, 255]
+        result = np.asarray(bg.finish_edges(Image.fromarray(rgba), Image.fromarray(mask)))
+        np.testing.assert_array_equal(result[:, :, :3], rgba[:, :, :3])
+
+    def test_color_recovery_is_independent_of_tile_boundaries(self):
+        mask = np.tile(np.arange(139, dtype=np.int32)[:, None], (1, 171))
+        mask = np.clip((mask + np.arange(171) - 145) * 46, 0, 255).astype(np.uint8)
+        rgba = Image.fromarray(mask).convert("RGBA")
+        expected = bg.finish_edges(rgba, Image.fromarray(mask))
+        with patch.object(bg, "TILE", 37):
+            tiled = bg.finish_edges(rgba, Image.fromarray(mask))
+        self.assertEqual(tiled.tobytes(), expected.tobytes())
+
 
 if __name__ == "__main__":
     unittest.main()

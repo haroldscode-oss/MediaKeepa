@@ -1,4 +1,4 @@
-# MediaKeepa Desktop 1.2
+# MediaKeepa Desktop 1.3
 
 ## Open the app
 
@@ -16,7 +16,9 @@ Setup downloads and verifies yt-dlp, Node.js, FFmpeg, FFprobe and two CPU models
 
 - **Media Downloader** needs internet access. Paste a URL and choose a format. The desktop app uses your PC’s network and runs yt-dlp signed out. A site may still require sign-in or restrict a link. When YouTube makes only a public cover available, use **Download PNG** or **Retry video and audio**.
 - **Audio Separator** runs the [UVR MDX-Net Inst HQ 3 model](https://github.com/TRvlvr/model_repo/releases/tag/all_public_uvr_models) on your CPU. It produces stereo 24-bit WAV files for vocals and music plus a ZIP. Processing time and results can differ from the hosted GPU version.
-- **Background Remover** runs [BiRefNet Lite](https://huggingface.co/ZhengPeng7/BiRefNet_lite) on your CPU using the [ONNX model distributed by rembg](https://github.com/danielgatis/rembg/blob/main/rembg/sessions/birefnet_general_lite.py). Setup downloads the 224 MB model once and verifies its checksum. The [model license](source/BiRefNet-LICENSE.txt) is included in the app. MediaKeepa estimates the subject at 1024 × 1024, strengthens weak patches inside the subject and refines edges using the original image. It keeps the source colors and respects existing transparency. Processing can take several seconds, especially on first use.
+- **Background Remover** runs [BiRefNet Lite](https://huggingface.co/ZhengPeng7/BiRefNet_lite) on your CPU using the [ONNX model distributed by rembg](https://github.com/danielgatis/rembg/blob/main/rembg/sessions/birefnet_general_lite.py). Setup downloads the 224 MB model once and verifies its checksum. The [model license](source/BiRefNet-LICENSE.txt) is included in the app. MediaKeepa estimates the subject at 1024 × 1024, strengthens weak patches inside the subject and refines edges using the original image. Processing can take several seconds, especially on first use.
+
+Version 1.3 keeps the 1.2 transparency mask. At soft edges, it samples nearby foreground and background colors to reduce halos when you place a cutout on a new background. The correction skips fully opaque and fully transparent pixels, existing translucent PNG pixels and areas without enough color information. It runs locally and needs no additional model.
 
 Choose an image and select **Remove Background**. Click **Before** to fade the original background in or **After** to fade it out. The checkerboard shows transparent areas. **Download PNG** always saves the full-resolution transparent result, including when viewing **Before**. **New image** returns to the upload area.
 
@@ -30,4 +32,8 @@ Install the frontend dependencies in `spark-template` and run `.\EXE\source\buil
 
 To test a fresh installation run `.\.venv\Scripts\python.exe EXE\source\smoke_test.py` from the project root. Add `--busy-port` to test startup when another app uses the preferred port. Add `--url` and a quoted video link for a full PNG, MP4 and MP3 download test. The smoke test uses a temporary profile and discards its outputs.
 
-Run `.\.venv\Scripts\python.exe EXE\source\test_background.py` for offline tests of edge refinement, foreground protection, existing transparency and photo orientation. Run `.\.venv\Scripts\python.exe EXE\source\test_preview.py` to check the installed preview and fonts in Chrome.
+Run `.\.venv\Scripts\python.exe EXE\source\test_background.py` for offline tests of edge refinement, foreground protection, color fringes on light and dark backgrounds, existing transparency and photo orientation. Run `.\.venv\Scripts\python.exe EXE\source\test_preview.py` to check the installed preview and fonts in Chrome.
+
+## Restore version 1.2
+
+The [desktop-v1.2.0 tag](https://github.com/haroldscode-oss/MediaKeepa/tree/desktop-v1.2.0/EXE) contains the previous source, installer and SHA-256 checksum. Save any open results, close MediaKeepa and run that version of **MediaKeepa Setup.exe** to return to 1.2. Setup reuses matching local models.
