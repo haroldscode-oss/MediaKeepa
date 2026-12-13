@@ -19,7 +19,7 @@ if ($ReuseStage) {
     Set-Content -LiteralPath $stageFile -Value $stage -Encoding UTF8
 }
 
-foreach ($name in 'desktop.py','local_audio.py','prepare.py') {
+foreach ($name in 'desktop.py','local_audio.py','local_background.py','BiRefNet-LICENSE.txt','prepare.py') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $stage -Force
 }
 foreach ($name in 'server.py','youtube_originals.py') {

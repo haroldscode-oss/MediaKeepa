@@ -12,8 +12,8 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 [assembly: AssemblyTitle("MediaKeepa")]
 [assembly: AssemblyProduct("MediaKeepa Desktop")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 internal sealed class MainWindow : Form {
     private readonly string root = AppDomain.CurrentDomain.BaseDirectory;

@@ -1,5 +1,4 @@
 """Local-only adapter. No credentials, deployed services or shared temp files."""
-from functools import lru_cache
 import os
 from pathlib import Path
 import secrets
@@ -18,16 +17,10 @@ class QuietProcess(subprocess.Popen):
         super().__init__(*args, **kwargs)
 
 
-@lru_cache(maxsize=1)
-def background_model():
-    import onnxruntime as ort
-    from prepare import FILES, valid
-    path = ROOT / "u2netp.onnx"
-    if not valid(path, FILES["Background"][1]):
-        raise RuntimeError("Reinstall MediaKeepa to restore the background model.")
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = min(4, os.cpu_count() or 2)
-    return ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
+def remove_background(image_bytes):
+    # Keep the image stack out of the downloader's startup path.
+    from local_background import remove
+    return remove(image_bytes)
 
 
 def main():
@@ -74,7 +67,16 @@ def main():
         return local_audio.separate(job_id, path, server)
 
     server.run_local_audio_separation = separate
-    server.get_cpu_background_remover_session = background_model
+    server.run_cpu_background_removal = remove_background
+    # The shared web job runner labels its built-in CPU path as U2Net.
+    complete = server.complete_background_remover_job
+
+    def finish_background(job_id, result_bytes, original_name, processor):
+        if processor == "local-u2netp":
+            processor = "local-birefnet-lite"
+        return complete(job_id, result_bytes, original_name, processor)
+
+    server.complete_background_remover_job = finish_background
     key = secrets.token_hex(32)
 
     def private_api(environ, start_response):

@@ -62,6 +62,7 @@ def test_processing(session, base, root):
     job = session.post(base + "/api/background-remover", files={"image": ("test.png", logo)}, timeout=15)
     assert job.status_code == 202, job.text
     image = wait_job(session, base + "/api/background-remover/status/" + job.json()["job_id"])
+    assert image["processor"] == "local-birefnet-lite"
     preview = session.get(base + image["preview_url"], timeout=15)
     preview.raise_for_status()
     png = session.get(base + image["download_url"], timeout=15)
@@ -69,7 +70,7 @@ def test_processing(session, base, root):
     assert preview.content == png.content and png.headers["Content-Disposition"].startswith("attachment")
     with Image.open(io.BytesIO(png.content)) as im:
         assert im.mode == "RGBA" and im.size == (800, 800)
-        assert im.getchannel("A").getextrema()[0] == 0
+        assert im.getchannel("A").getextrema() == (0, 255)
         print("Background removal", im.size, im.mode, im.getchannel("A").getextrema())
 
     # The second block is short, exercising the crossfade and final sample count.

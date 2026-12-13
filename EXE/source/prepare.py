@@ -12,6 +12,8 @@ import requests
 
 ROOT = Path(__file__).resolve().parent
 PREVIOUS = ROOT.parent / "App"
+BACKGROUND_MODEL = "BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx"
+BACKGROUND_BYTES = 224_005_088
 FILES = {
     "yt-dlp": (
         "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp.exe",
@@ -30,9 +32,9 @@ FILES = {
          "ffmpeg-9.1-essentials_build/bin/ffprobe.exe": "df0199f606faa88e9ad192732a7c3987acfb647663534c297772e17730611a08"},
     ),
     "Background": (
-        "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx",
-        "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8",
-        {"u2netp.onnx": None},
+        "https://github.com/danielgatis/rembg/releases/download/v0.0.0/" + BACKGROUND_MODEL,
+        "5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333",
+        {BACKGROUND_MODEL: None},
     ),
     "Audio": (
         "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_3.onnx",
@@ -49,7 +51,7 @@ def valid(path, digest):
         return hashlib.file_digest(stream, "sha256").hexdigest() == digest
 
 
-def download(url, dest, digest):
+def download(url, dest, digest, limit):
     for attempt in range(3):
         try:
             with requests.get(url, stream=True, timeout=(12, 45)) as response:
@@ -58,7 +60,7 @@ def download(url, dest, digest):
                 with dest.open("wb") as out:
                     for chunk in response.iter_content(512 * 1024):
                         size += len(chunk)
-                        if size > 200 * 1024 * 1024:
+                        if size > limit:
                             raise ValueError("Unexpectedly large download.")
                         out.write(chunk)
             if not valid(dest, digest):
@@ -83,7 +85,7 @@ def install(label):
     temp = ROOT / "download.part"
     try:
         print("Downloading " + label, flush=True)
-        download(url, temp, digest)
+        download(url, temp, digest, BACKGROUND_BYTES if label == "Background" else 200 * 1024 * 1024)
         if url.endswith(".zip"):
             with zipfile.ZipFile(temp) as archive:
                 for name in members:
@@ -102,6 +104,8 @@ def install(label):
 def check():
     import flask, flask_cors, flask_limiter, numpy, onnxruntime, waitress
     from PIL import Image
+    from local_background import background_model
+    background_model()
     for exe in ["yt-dlp", "node", "ffmpeg", "ffprobe"]:
         flag = "-version" if exe.startswith("ff") else "--version"
         args = [ROOT / (exe + ".exe"), flag]
