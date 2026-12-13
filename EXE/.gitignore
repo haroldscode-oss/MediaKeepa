@@ -1,0 +1,4 @@
+*.exe
+*.lnk
+*.sha256
+__pycache__/

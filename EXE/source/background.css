@@ -1,0 +1,145 @@
+@import "./inter/inter.css";
+
+.mk-compare {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+
+.mk-compare-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  min-height: 2.5rem;
+}
+
+.mk-compare button {
+  cursor: pointer;
+}
+
+.mk-compare button:disabled {
+  cursor: default;
+}
+
+.mk-reset,
+.mk-switch button {
+  min-height: 2.25rem;
+  font-size: .875rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+.mk-reset:hover:enabled,
+.mk-switch button:hover:enabled {
+  color: var(--foreground);
+}
+
+.mk-reset:disabled {
+  opacity: .5;
+}
+
+.mk-switch {
+  display: flex;
+  background: var(--muted);
+  border-radius: .75rem;
+  padding: 2px;
+}
+
+.mk-switch button {
+  width: clamp(4rem, 12vw, 5rem);
+  border-radius: .625rem;
+  transition: background-color .18s, color .18s, box-shadow .18s;
+}
+
+.mk-switch button[aria-pressed="true"] {
+  color: var(--foreground);
+  background: var(--background);
+  box-shadow: 0 0 0 1px var(--border), 0 1px 3px #0000000d;
+}
+
+.mk-switch button:disabled[aria-pressed="false"] {
+  opacity: .65;
+}
+
+.mk-compare button:focus-visible {
+  outline: 2px solid var(--foreground);
+  outline-offset: 2px;
+}
+
+/* The original determines both layers' bounds, including for tall photos. */
+.mk-checkerboard {
+  justify-self: center;
+  max-width: 100%;
+  background: repeating-conic-gradient(#ddd 0 25%, #f5f5f5 0 50%) 0 0 / 16px 16px;
+}
+
+.mk-images {
+  isolation: isolate;
+  position: relative;
+}
+
+.mk-images img {
+  display: block;
+  max-width: 100%;
+  max-height: clamp(12rem, 100svh - 16rem, 36rem);
+  width: auto;
+  height: auto;
+  transition: opacity 400ms ease-in-out;
+}
+
+/* Add the two weighted layers inside their own group. Identical foreground
+   pixels stay solid, even at the midpoint, and soft edges retain their alpha. */
+.mk-images .mk-cutout {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  mix-blend-mode: plus-lighter;
+  opacity: 0;
+}
+
+.mk-images[data-after="true"] img:first-child {
+  opacity: 0;
+}
+
+.mk-images[data-after="true"] .mk-cutout {
+  opacity: 1;
+}
+
+.mk-file {
+  display: grid;
+  min-width: 0;
+  font-size: .875rem;
+  line-height: 1.25rem;
+}
+
+.mk-file span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.mk-file small {
+  color: var(--muted-foreground);
+  font-size: .75rem;
+}
+
+.mk-working {
+  font-size: .875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.mk-working progress {
+  display: block;
+  width: 100%;
+  height: .375rem;
+  accent-color: var(--foreground);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mk-images img, .mk-switch button {
+    transition: none;
+  }
+}

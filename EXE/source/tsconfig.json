@@ -1,0 +1,12 @@
+{
+  "extends": "../../spark-template/tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["../../spark-template/src/*"],
+      "react": ["../../spark-template/node_modules/@types/react"],
+      "react/*": ["../../spark-template/node_modules/@types/react/*"],
+      "*": ["../../spark-template/node_modules/*"]
+    }
+  },
+  "include": ["*.tsx", "../../spark-template/src/vite-end.d.ts"]
+}
